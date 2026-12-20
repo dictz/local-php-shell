@@ -1,7 +1,10 @@
 name: Build APK
 
 on:
-  push:
+  workflow_run:
+    workflows: ["Build PHP arm64"]
+    types:
+      - completed
   workflow_dispatch:
 
 permissions:
@@ -9,6 +12,7 @@ permissions:
 
 jobs:
   apk:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -21,6 +25,7 @@ jobs:
           mkdir -p app/src/main/jniLibs/arm64-v8a
           gh release download php-arm64 --pattern "libphp.so" --dir app/src/main/jniLibs/arm64-v8a --clobber
           chmod +x app/src/main/jniLibs/arm64-v8a/libphp.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/libphp.so
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -28,8 +33,16 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Ensure Android SDK and licenses
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          SDKMANAGER=$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "${SDKMANAGER}" ]; then
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            "${SDKMANAGER}" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -45,14 +58,14 @@ jobs:
         run: |
           if [ -n "${KEYSTORE_BASE64}" ]; then
             printf '%s' "${KEYSTORE_BASE64}" | base64 -d > /tmp/release.jks
-            gradle assembleRelease \
+            gradle assembleRelease --stacktrace \
               -Pandroid.injected.signing.store.file=/tmp/release.jks \
               -Pandroid.injected.signing.store.password="${KEYSTORE_PASSWORD}" \
               -Pandroid.injected.signing.key.alias="${KEY_ALIAS}" \
               -Pandroid.injected.signing.key.password="${KEY_PASSWORD}"
             rm -f /tmp/release.jks
           else
-            gradle assembleDebug
+            gradle assembleDebug --stacktrace
           fi
 
       - name: Upload APK artifact
