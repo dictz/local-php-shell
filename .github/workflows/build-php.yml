@@ -9,45 +9,152 @@ permissions:
 jobs:
   php:
     runs-on: ubuntu-latest
-    env:
-      SPC_TARGET: "aarch64-linux-musl"
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install build dependencies
+      - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y autoconf automake bison curl flex g++ git jq libtool make pkg-config re2c unzip xz-utils
+          sudo apt-get install -y curl dpkg patchelf python3 tar xz-utils zstd
 
-      - name: Download static-php-cli (spc v3)
+      - name: Fetch native Android (Bionic) PHP and normalize libs for jniLibs
         run: |
-          ver=$(curl -fsSL "https://dl.static-php.dev/v3/spc-bin/LATEST_VERSION.txt" | tr -d '[:space:]')
-          curl -fsSL -o spc "https://dl.static-php.dev/v3/spc-bin/${ver}/spc-linux-x86_64"
-          chmod +x spc
-          ./spc --version
+          python3 - <<'PY'
+          import os
+          import re
+          import shutil
+          import subprocess
+          import urllib.request
+          from collections import deque
 
-      - name: Build fully static PHP CLI for arm64 (aarch64-linux-musl)
-        run: |
-          ./spc doctor --auto-fix
-          ./spc craft -vvv
-          test -f buildroot/bin/php
-          cp buildroot/bin/php libphp.so
-          chmod +x libphp.so
-          file libphp.so
+          REPO = "https://packages-cf.termux.dev/apt/termux-main"
+          PACKAGES_URL = f"{REPO}/dists/stable/main/binary-aarch64/Packages"
+          os.makedirs("work/debs", exist_ok=True)
+          os.makedirs("work/root", exist_ok=True)
+          os.makedirs("work/jni", exist_ok=True)
 
-      - name: Upload libphp.so artifact
+          print("Downloading Termux Packages index...")
+          raw = urllib.request.urlopen(PACKAGES_URL, timeout=60).read().decode("utf-8", "replace")
+
+          pkgs = {}
+          for block in raw.strip().split("\n\n"):
+              info = {}
+              cur_key = None
+              for line in block.splitlines():
+                  if line.startswith(" ") and cur_key:
+                      info[cur_key] += " " + line.strip()
+                  elif ":" in line:
+                      k, v = line.split(":", 1)
+                      cur_key = k.strip()
+                      info[cur_key] = v.strip()
+              if "Package" in info and "Filename" in info:
+                  pkgs[info["Package"]] = info
+
+          skip_pkgs = {
+              "termux-tools", "termux-exec", "busybox", "dash", "bash",
+              "coreutils", "findutils", "sed", "grep", "gawk", "tar",
+              "gzip", "bzip2", "xz-utils", "unzip", "ca-certificates",
+              "command-not-found", "apt", "dpkg", "nano", "less"
+          }
+
+          def parse_deps(dep_str):
+              out = []
+              for part in dep_str.split(","):
+                  first = part.split("|")[0].strip()
+                  name = re.split(r"[\s(]", first, maxsplit=1)[0].strip()
+                  if name:
+                      out.append(name)
+              return out
+
+          queue = deque(["php", "php-gd"])
+          seen = set()
+          while queue:
+              name = queue.popleft()
+              if name in seen or name in skip_pkgs or name not in pkgs:
+                  continue
+              seen.add(name)
+              info = pkgs[name]
+              deb_url = f"{REPO}/{info['Filename']}"
+              deb_path = os.path.join("work/debs", os.path.basename(info["Filename"]))
+              print(f"Fetching {name}...")
+              urllib.request.urlretrieve(deb_url, deb_path)
+              subprocess.run(["dpkg-deb", "-x", deb_path, "work/root"], check=True)
+              for d in parse_deps(info.get("Depends", "")):
+                  if d not in seen:
+                      queue.append(d)
+
+          prefix = "work/root/data/data/com.termux/files/usr"
+          php_bin = os.path.join(prefix, "bin", "php")
+          if not os.path.exists(php_bin):
+              raise RuntimeError("bin/php not found in extracted Termux packages")
+
+          lib_dir = os.path.join(prefix, "lib")
+          # Map every real ELF shared object and all symlink aliases to a flat lib*.so name
+          alias_to_flat = {}
+          flat_files = {}
+
+          for entry in sorted(os.listdir(lib_dir)):
+              if ".so" not in entry:
+                  continue
+              full = os.path.join(lib_dir, entry)
+              real = os.path.realpath(full)
+              if not os.path.isfile(real):
+                  continue
+              with open(real, "rb") as fh:
+                  if fh.read(4) != b"\x7fELF":
+                      continue
+              base = entry.split(".so")[0] + ".so"
+              if not base.startswith("lib"):
+                  base = "lib" + base
+              alias_to_flat[entry] = base
+              flat_files[base] = real
+
+          for base, real_path in flat_files.items():
+              dst = os.path.join("work/jni", base)
+              shutil.copy2(real_path, dst)
+              os.chmod(dst, 0o755)
+
+          php_dst = os.path.join("work/jni", "libphp.so")
+          shutil.copy2(php_bin, php_dst)
+          os.chmod(php_dst, 0o755)
+
+          # Rewrite NEEDED entries and SONAMEs so Android's linker finds every lib*.so in nativeLibraryDir
+          all_elfs = [os.path.join("work/jni", f) for f in sorted(os.listdir("work/jni")) if f.endswith(".so")]
+          for elf in all_elfs:
+              fname = os.path.basename(elf)
+              if fname != "libphp.so":
+                  subprocess.run(["patchelf", "--set-soname", fname, elf], check=False)
+              subprocess.run(["patchelf", "--set-rpath", "$ORIGIN", elf], check=False)
+              needed = subprocess.run(
+                  ["patchelf", "--print-needed", elf],
+                  capture_output=True, text=True, check=False
+              ).stdout.splitlines()
+              for dep in needed:
+                  dep = dep.strip()
+                  if dep in alias_to_flat and alias_to_flat[dep] != dep:
+                      subprocess.run(
+                          ["patchelf", "--replace-needed", dep, alias_to_flat[dep], elf],
+                          check=False
+                      )
+
+          print(f"Prepared {len(all_elfs)} native Android ELF binaries in work/jni")
+          PY
+          tar -czf php-arm64-libs.tar.gz -C work/jni .
+          cp work/jni/libphp.so libphp.so
+          ls -lh libphp.so php-arm64-libs.tar.gz
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: libphp-arm64-v8a
-          path: libphp.so
+          path: |
+            libphp.so
+            php-arm64-libs.tar.gz
 
-      - name: Publish libphp.so to php-arm64 release
+      - name: Publish to php-arm64 release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view php-arm64 >/dev/null 2>&1; then
-            gh release upload php-arm64 libphp.so --clobber
+            gh release upload php-arm64 libphp.so php-arm64-libs.tar.gz --clobber
           else
-            gh release create php-arm64 libphp.so --title "PHP arm64-v8a" --notes "Static PHP 8.5 CLI binary for arm64-v8a (aarch64-linux-musl)"
+            gh release create php-arm64 libphp.so php-arm64-libs.tar.gz --title "PHP arm64-v8a" --notes "Native Android Bionic PHP binary and libraries for arm64-v8a"
           fi
