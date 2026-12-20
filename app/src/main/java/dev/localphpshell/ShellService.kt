@@ -25,8 +25,13 @@ class ShellService : Service() {
         const val ACTION_RESTART = "dev.localphpshell.action.RESTART"
         const val ACTION_STOP = "dev.localphpshell.action.STOP"
 
-        const val ACTION_STATUS = "dev.localphpshell.action.STATUS"
+        const val ACTION_SERVER_READY = "dev.localphpshell.action.SERVER_READY"
+        const val ACTION_SERVER_ERROR = "dev.localphpshell.action.SERVER_ERROR"
+        const val ACTION_STATUS = ACTION_SERVER_READY
+
+        const val EXTRA_ROOT_DIR = "root_dir"
         const val EXTRA_URL = "url"
+        const val EXTRA_PORT = "port"
         const val EXTRA_TITLE = "title"
         const val EXTRA_FULLSCREEN = "fullscreen"
         const val EXTRA_THEME = "theme"
@@ -54,6 +59,13 @@ class ShellService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        intent?.getStringExtra(EXTRA_ROOT_DIR)?.takeIf { it.isNotBlank() }?.let { incomingRoot ->
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_ROOT_DIR, incomingRoot)
+                .apply()
+        }
+
         when (intent?.action) {
             ACTION_STOP -> {
                 stopPhp()
@@ -178,9 +190,10 @@ class ShellService : Service() {
         updateNotification(buildNotification(subtitle, lanUrl))
 
         sendBroadcast(
-            Intent(ACTION_STATUS).apply {
+            Intent(ACTION_SERVER_READY).apply {
                 setPackage(packageName)
                 putExtra(EXTRA_URL, localUrl)
+                putExtra(EXTRA_PORT, port)
                 putExtra(EXTRA_TITLE, config.title)
                 putExtra(EXTRA_FULLSCREEN, config.fullscreen)
                 putExtra(EXTRA_THEME, config.theme)
@@ -340,7 +353,7 @@ class ShellService : Service() {
     private fun sendError(message: String) {
         updateNotification(buildNotification("Ошибка запуска PHP", null))
         sendBroadcast(
-            Intent(ACTION_STATUS).apply {
+            Intent(ACTION_SERVER_ERROR).apply {
                 setPackage(packageName)
                 putExtra(EXTRA_ERROR, message)
             }
