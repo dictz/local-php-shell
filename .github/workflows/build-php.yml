@@ -1,0 +1,53 @@
+name: Build PHP arm64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  php:
+    runs-on: ubuntu-latest
+    env:
+      SPC_TARGET: "aarch64-linux-musl"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake bison curl flex g++ git jq libtool make pkg-config re2c unzip xz-utils
+
+      - name: Download static-php-cli (spc v3)
+        run: |
+          ver=$(curl -fsSL "https://dl.static-php.dev/v3/spc-bin/LATEST_VERSION.txt" | tr -d '[:space:]')
+          curl -fsSL -o spc "https://dl.static-php.dev/v3/spc-bin/${ver}/spc-linux-x86_64"
+          chmod +x spc
+          ./spc --version
+
+      - name: Build fully static PHP CLI for arm64 (aarch64-linux-musl)
+        run: |
+          ./spc doctor --auto-fix
+          ./spc craft -vvv
+          test -f buildroot/bin/php
+          cp buildroot/bin/php libphp.so
+          chmod +x libphp.so
+          file libphp.so
+
+      - name: Upload libphp.so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libphp-arm64-v8a
+          path: libphp.so
+
+      - name: Publish libphp.so to php-arm64 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view php-arm64 >/dev/null 2>&1; then
+            gh release upload php-arm64 libphp.so --clobber
+          else
+            gh release create php-arm64 libphp.so --title "PHP arm64-v8a" --notes "Static PHP 8.5 CLI binary for arm64-v8a (aarch64-linux-musl)"
+          fi
