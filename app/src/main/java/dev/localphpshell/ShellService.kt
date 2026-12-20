@@ -93,13 +93,13 @@ class ShellService : Service() {
         val rootPath = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_ROOT_DIR, null)
         if (rootPath.isNullOrBlank()) {
-            sendError("Корневая папка не выбрана.")
+            sendError("Корневая папка не выбрана.", null)
             return
         }
 
         val rootDir = File(rootPath)
         if (!rootDir.exists() || !rootDir.isDirectory) {
-            sendError("Папка не найдена: $rootPath")
+            sendError("Папка не найдена: $rootPath", null)
             return
         }
 
@@ -113,13 +113,13 @@ class ShellService : Service() {
 
         val docRoot = resolveDocRoot(rootDir, config.dir)
         if (docRoot == null || !docRoot.exists() || !docRoot.isDirectory) {
-            sendError("Не найдена папка проекта '${config.dir}' внутри $rootPath")
+            sendError("Не найдена папка проекта '${config.dir}' внутри $rootPath", rootDir)
             return
         }
 
         val entryFile = File(docRoot, config.entry)
         if (!entryFile.exists() || !entryFile.isFile) {
-            sendError("Не найден стартовый файл '${config.entry}' в ${docRoot.absolutePath}")
+            sendError("Не найден стартовый файл '${config.entry}' в ${docRoot.absolutePath}", rootDir)
             return
         }
 
@@ -128,7 +128,7 @@ class ShellService : Service() {
 
         val phpBin = File(applicationInfo.nativeLibraryDir, "libphp.so")
         if (!phpBin.exists()) {
-            sendError("Не найден встроенный бинарник PHP: ${phpBin.absolutePath}")
+            sendError("Не найден встроенный бинарник PHP: ${phpBin.absolutePath}", rootDir)
             return
         }
 
@@ -138,10 +138,15 @@ class ShellService : Service() {
 
         val command = mutableListOf(
             phpBin.absolutePath,
+            "-n",
             "-c", userPhpIni.absolutePath,
             "-d", "opcache.enable=0",
             "-d", "opcache.enable_cli=0",
+            "-d", "opcache.file_cache_only=0",
             "-d", "opcache.lockfile_path=${tmpDir.absolutePath}",
+            "-d", "sys_temp_dir=${tmpDir.absolutePath}",
+            "-d", "upload_tmp_dir=${tmpDir.absolutePath}",
+            "-d", "session.save_path=${tmpDir.absolutePath}",
             "-S", "$bindHost:$port",
             "-t", docRoot.absolutePath
         )
@@ -162,19 +167,19 @@ class ShellService : Service() {
                 .redirectOutput(logFile)
                 .start()
         } catch (e: Exception) {
-            sendError("Ошибка запуска PHP: ${e.message}")
+            sendError("Ошибка запуска PHP: ${e.message}", rootDir)
             return
         }
 
         phpProcess = process
 
-        if (!waitForPort("127.0.0.1", port, 4000L, process)) {
+        if (!waitForPort("127.0.0.1", port, 6000L, process)) {
             val tail = if (logFile.exists()) {
-                logFile.readLines().takeLast(12).joinToString("\n")
+                logFile.readLines().takeLast(15).joinToString("\n")
             } else {
                 ""
             }
-            sendError("Не запустился PHP на порту $port\n$tail".trim())
+            sendError("Не запустился PHP на порту $port\n$tail".trim(), rootDir)
             return
         }
 
@@ -194,6 +199,7 @@ class ShellService : Service() {
                 setPackage(packageName)
                 putExtra(EXTRA_URL, localUrl)
                 putExtra(EXTRA_PORT, port)
+                putExtra("entry", cleanEntry)
                 putExtra(EXTRA_TITLE, config.title)
                 putExtra(EXTRA_FULLSCREEN, config.fullscreen)
                 putExtra(EXTRA_THEME, config.theme)
@@ -249,7 +255,7 @@ class ShellService : Service() {
             try {
                 Socket().use { socket ->
                     socket.connect(InetSocketAddress(host, port), 150)
-                    return true
+                    return process.isAlive
                 }
             } catch (_: Exception) {
                 Thread.sleep(80)
@@ -350,8 +356,19 @@ class ShellService : Service() {
         }
     }
 
-    private fun sendError(message: String) {
-        updateNotification(buildNotification("Ошибка запуска PHP", null))
+    private fun sendError(message: String, rootDir: File?) {
+        if (rootDir != null && rootDir.exists() && rootDir.isDirectory) {
+            try {
+                File(rootDir, "last_error.txt").writeText(message + "\n", Charsets.UTF_8)
+            } catch (_: Exception) {
+            }
+        }
+        val shortLine = message.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .lastOrNull()
+            ?: message
+        updateNotification(buildNotification(shortLine, null))
         sendBroadcast(
             Intent(ACTION_SERVER_ERROR).apply {
                 setPackage(packageName)
@@ -398,6 +415,7 @@ class ShellService : Service() {
             .setSmallIcon(android.R.drawable.ic_menu_manage)
             .setContentTitle(currentConfig?.title ?: "Local PHP Shell")
             .setContentText(contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
             .setOngoing(true)
             .addAction(android.R.drawable.ic_menu_compass, "Сменить папку", pickPending)
             .addAction(android.R.drawable.ic_popup_sync, "Перезапустить", restartPending)
