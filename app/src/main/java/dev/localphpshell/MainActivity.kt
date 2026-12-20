@@ -7,191 +7,119 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.Settings
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
+import android.text.TextUtils
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
-    private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var activePort: Int = 0
+    private var pendingFolderPick: Boolean = false
 
     private val serverReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            when (intent.action) {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
                 ShellService.ACTION_SERVER_READY -> {
-                    activePort = intent.getIntExtra(ShellService.EXTRA_PORT, 0)
-                    val url = intent.getStringExtra(ShellService.EXTRA_URL) ?: return
-                    val title = intent.getStringExtra(ShellService.EXTRA_TITLE)
-                    val fullscreen = intent.getBooleanExtra(ShellService.EXTRA_FULLSCREEN, false)
+                    val port = intent.getIntExtra(ShellService.EXTRA_PORT, 0)
+                    val entry = intent.getStringExtra("entry") ?: "app.php"
+                    val title = intent.getStringExtra("title")
                     if (!title.isNullOrBlank()) {
                         setTitle(title)
                     }
-                    applyFullscreen(fullscreen)
-                    if (webView.parent == null) {
-                        setContentView(webView)
+                    if (port > 0) {
+                        activePort = port
+                        webView.loadUrl("http://127.0.0.1:$port/$entry")
                     }
-                    webView.loadUrl(url)
                 }
                 ShellService.ACTION_SERVER_ERROR -> {
-                    val message = intent.getStringExtra(ShellService.EXTRA_ERROR) ?: "Server error"
-                    showStatusScreen(message, offerFolderPick = true)
+                    val msg = intent.getStringExtra(ShellService.EXTRA_ERROR)
+                        ?: "Failed to start local PHP server."
+                    showStatusHtml("Server Error", msg)
+                }
+                ShellService.ACTION_CLOSE_APP -> {
+                    finishAndRemoveTask()
                 }
             }
         }
     }
 
-    private val pickFolderLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri ->
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        ensureStorageAndStart()
+    }
+
+    private val storagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        ensureStorageAndStart()
+    }
+
+    private val allFilesLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        ensureStorageAndStart()
+    }
+
+    private val folderPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val treeUri = result.data?.data
         if (treeUri != null) {
             val resolved = resolveTreeUriToPath(treeUri)
-            if (resolved != null && File(resolved).isDirectory) {
-                getSharedPreferences(ShellService.PREFS_NAME, MODE_PRIVATE)
-                    .edit()
-                    .putString(ShellService.KEY_ROOT_DIR, resolved)
-                    .apply()
-                startShellService(resolved)
-                return@registerForActivityResult
+            if (resolved != null) {
+                ShellService.saveRootPath(this, resolved)
+                startShellService(resolved, ShellService.ACTION_RESTART)
+            } else {
+                showStatusHtml(
+                    "Unsupported Folder",
+                    "Please choose a directory inside internal storage (/storage/emulated/0/...)."
+                )
             }
-        }
-        val saved = getSavedRootDir()
-        if (saved != null && File(saved).isDirectory) {
-            startShellService(saved)
-        } else {
-            showStatusScreen("Выберите корневую папку с app.ini", offerFolderPick = true)
+        } else if (ShellService.getSavedRootPath(this).isNullOrBlank()) {
+            showStatusHtml(
+                "Folder Not Selected",
+                "Select a root folder containing app.ini and your project directory."
+            )
         }
     }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val callback = fileCallback ?: return@registerForActivityResult
-        fileCallback = null
-        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
-        callback.onReceiveValue(uris)
-    }
-
-    private val manageStorageLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) {
-        ensureFolderAndStart(forcePick = false)
-    }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        webView = createWebView()
-        requestNotificationPermissionIfNeeded()
-
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (webView.parent != null && webView.canGoBack()) {
-                    webView.goBack()
-                } else {
-                    finish()
-                }
-            }
-        })
-
-        val forcePick = intent.getBooleanExtra(EXTRA_PICK_FOLDER, false)
-        ensureStorageAndStart(forcePick)
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_PICK_FOLDER, false)) {
-            ensureStorageAndStart(forcePick = true)
+        val callback = filePathCallback
+        filePathCallback = null
+        if (callback != null) {
+            val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+            callback.onReceiveValue(uris)
         }
     }
-
-    override fun onStart() {
-        super.onStart()
-        val filter = IntentFilter().apply {
-            addAction(ShellService.ACTION_SERVER_READY)
-            addAction(ShellService.ACTION_SERVER_ERROR)
-        }
-        ContextCompat.registerReceiver(this, serverReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
-    }
-
-    override fun onStop() {
-        super.onStop()
-        unregisterReceiver(serverReceiver)
-    }
-
-    override fun onDestroy() {
-        fileCallback?.onReceiveValue(null)
-        fileCallback = null
-        webView.destroy()
-        super.onDestroy()
-    }
-
-    private fun ensureStorageAndStart(forcePick: Boolean) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-            showStoragePermissionScreen()
-            return
-        }
-        ensureFolderAndStart(forcePick)
-    }
-
-    private fun ensureFolderAndStart(forcePick: Boolean) {
-        val saved = getSavedRootDir()
-        if (forcePick || saved == null || !File(saved).isDirectory) {
-            showStatusScreen("Выберите корневую папку проекта (рядом с app.ini)", offerFolderPick = true)
-            pickFolderLauncher.launch(null)
-        } else {
-            startShellService(saved)
-        }
-    }
-
-    private fun startShellService(rootDir: String) {
-        showStatusScreen("Запуск локального PHP-сервера…", offerFolderPick = false)
-        val serviceIntent = Intent(this, ShellService::class.java).apply {
-            action = ShellService.ACTION_START
-            putExtra(ShellService.EXTRA_ROOT_DIR, rootDir)
-        }
-        ContextCompat.startForegroundService(this, serviceIntent)
-    }
-
-    private fun getSavedRootDir(): String? =
-        getSharedPreferences(ShellService.PREFS_NAME, MODE_PRIVATE)
-            .getString(ShellService.KEY_ROOT_DIR, null)
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createWebView(): WebView {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         if (BuildConfig.DEBUG) {
             WebView.setWebContentsDebuggingEnabled(true)
         }
-        return WebView(this).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
+
+        webView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
@@ -200,122 +128,170 @@ class MainActivity : AppCompatActivity() {
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
-                    view: WebView,
-                    request: WebResourceRequest
+                    view: WebView?,
+                    request: WebResourceRequest?
                 ): Boolean {
-                    val uri = request.url
-                    val isLocal = (uri.host == "127.0.0.1" || uri.host == "localhost") &&
-                        (activePort == 0 || uri.port == activePort)
-                    return !isLocal
+                    val uri = request?.url ?: return false
+                    val host = uri.host ?: ""
+                    return host != "127.0.0.1" && host != "localhost"
                 }
             }
             webChromeClient = object : WebChromeClient() {
                 override fun onShowFileChooser(
-                    view: WebView,
-                    callback: ValueCallback<Array<Uri>>,
-                    params: FileChooserParams
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
                 ): Boolean {
-                    fileCallback?.onReceiveValue(null)
-                    fileCallback = callback
+                    this@MainActivity.filePathCallback?.onReceiveValue(null)
+                    this@MainActivity.filePathCallback = filePathCallback
                     return try {
-                        fileChooserLauncher.launch(params.createIntent())
+                        val chooserIntent = fileChooserParams?.createIntent()
+                            ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "*/*"
+                            }
+                        fileChooserLauncher.launch(chooserIntent)
                         true
-                    } catch (_: Exception) {
-                        fileCallback = null
+                    } catch (e: Exception) {
+                        this@MainActivity.filePathCallback = null
                         false
                     }
                 }
             }
         }
+        setContentView(webView)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    finish()
+                }
+            }
+        })
+
+        val filter = IntentFilter().apply {
+            addAction(ShellService.ACTION_SERVER_READY)
+            addAction(ShellService.ACTION_SERVER_ERROR)
+            addAction(ShellService.ACTION_CLOSE_APP)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            serverReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+
+        pendingFolderPick = intent?.getBooleanExtra(ShellService.EXTRA_PICK_FOLDER, false) == true
+        requestNotificationThenContinue()
     }
 
-    private fun applyFullscreen(fullscreen: Boolean) {
-        val controller = WindowCompat.getInsetsController(window, window.decorView)
-        if (fullscreen) {
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
-        } else {
-            controller.show(WindowInsetsCompat.Type.systemBars())
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(ShellService.EXTRA_PICK_FOLDER, false)) {
+            pendingFolderPick = true
+            ensureStorageAndStart()
         }
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(serverReceiver) }
+        webView.destroy()
+        super.onDestroy()
+    }
+
+    private fun requestNotificationThenContinue() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            ensureStorageAndStart()
         }
     }
 
-    private fun showStoragePermissionScreen() {
-        val layout = buildBaseLayout()
-        layout.addView(TextView(this).apply {
-            text = "Для прямой работы PHP с файлами выбранной папки требуется доступ ко всем файлам."
-            textSize = 16f
-            gravity = Gravity.CENTER
-        })
-        layout.addView(Button(this).apply {
-            text = "Выдать доступ"
-            setOnClickListener {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val intent = Intent(
-                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
-                    manageStorageLauncher.launch(intent)
-                }
+    private fun ensureStorageAndStart() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (!Environment.isExternalStorageManager()) {
+                val manageIntent = Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                allFilesLauncher.launch(manageIntent)
+                return
             }
-        })
-        setContentView(layout)
-    }
-
-    private fun showStatusScreen(message: String, offerFolderPick: Boolean) {
-        val layout = buildBaseLayout()
-        layout.addView(TextView(this).apply {
-            text = message
-            textSize = 15f
-            gravity = Gravity.CENTER
-        })
-        if (offerFolderPick) {
-            layout.addView(Button(this).apply {
-                text = "Выбрать папку"
-                setOnClickListener { pickFolderLauncher.launch(null) }
-            })
-            val saved = getSavedRootDir()
-            if (saved != null && File(saved).isDirectory) {
-                layout.addView(Button(this).apply {
-                    text = "Повторить"
-                    setOnClickListener { startShellService(saved) }
-                })
-            }
+        } else if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
         }
-        setContentView(layout)
+
+        val saved = ShellService.getSavedRootPath(this)
+        if (pendingFolderPick || saved.isNullOrBlank() || !File(saved).isDirectory) {
+            pendingFolderPick = false
+            openFolderPicker()
+            return
+        }
+        startShellService(saved, ShellService.ACTION_START)
     }
 
-    private fun buildBaseLayout(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        gravity = Gravity.CENTER
-        setPadding(48, 48, 48, 48)
-        setBackgroundColor(Color.TRANSPARENT)
-        visibility = View.VISIBLE
+    private fun openFolderPicker() {
+        val pickIntent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        }
+        folderPickerLauncher.launch(pickIntent)
+    }
+
+    private fun startShellService(rootPath: String, action: String) {
+        showStatusHtml("Starting Server", "Starting local PHP server...")
+        val serviceIntent = Intent(this, ShellService::class.java)
+            .setAction(action)
+            .putExtra(ShellService.EXTRA_ROOT_DIR, rootPath)
+        ContextCompat.startForegroundService(this, serviceIntent)
     }
 
     private fun resolveTreeUriToPath(treeUri: Uri): String? {
-        val docId = DocumentsContract.getTreeDocumentId(treeUri)
-        val parts = docId.split(":", limit = 2)
-        val volume = parts[0]
-        val rel = parts.getOrNull(1).orEmpty().trimStart('/')
-        val base = if (volume.equals("primary", ignoreCase = true)) {
-            Environment.getExternalStorageDirectory().absolutePath
-        } else {
-            "/storage/$volume"
-        }
-        return if (rel.isEmpty()) base else "$base/$rel"
+        return runCatching {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parts = docId.split(":")
+            val volume = parts[0]
+            val rel = if (parts.size > 1) parts[1] else ""
+            if (volume.equals("primary", ignoreCase = true)) {
+                val base = Environment.getExternalStorageDirectory().absolutePath
+                if (rel.isEmpty()) base else "$base/$rel"
+            } else {
+                null
+            }
+        }.getOrNull()
     }
 
-    companion object {
-        const val EXTRA_PICK_FOLDER = "dev.localphpshell.PICK_FOLDER"
+    private fun showStatusHtml(heading: String, details: String) {
+        val safeHeading = TextUtils.htmlEncode(heading)
+        val safeDetails = TextUtils.htmlEncode(details).replace("\n", "<br>")
+        val html = """
+            <!doctype html>
+            <html lang="en">
+            <head>
+              <meta charset="utf-8">
+              <meta name="viewport" content="width=device-width, initial-scale=1">
+              <style>
+                body { font-family: sans-serif; padding: 20px; line-height: 1.5; }
+                h2 { margin-top: 0; }
+                pre { white-space: pre-wrap; word-break: break-word; font-size: 13px; }
+              </style>
+            </head>
+            <body>
+              <h2>$safeHeading</h2>
+              <pre>$safeDetails</pre>
+            </body>
+            </html>
+        """.trimIndent()
+        webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
     }
 }
