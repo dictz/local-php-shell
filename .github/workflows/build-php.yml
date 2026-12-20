@@ -15,7 +15,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y curl dpkg patchelf python3 tar xz-utils zstd
 
-      - name: Fetch native Android (Bionic) PHP and normalize libs for jniLibs
+      - name: Fetch native Android (Bionic) PHP + GD and normalize libs for jniLibs
         run: |
           python3 - <<'PY'
           import os
@@ -141,6 +141,23 @@ jobs:
           shutil.copy2(php_bin, php_dst)
           os.chmod(php_dst, 0o755)
 
+          gd_candidates = [
+              os.path.join(lib_dir, "php", "gd.so"),
+          ]
+          for root_dir, _, files in os.walk(os.path.join(lib_dir, "php")):
+              if "gd.so" in files:
+                  cand = os.path.join(root_dir, "gd.so")
+                  if cand not in gd_candidates:
+                      gd_candidates.append(cand)
+
+          gd_src = next((p for p in gd_candidates if os.path.isfile(p)), None)
+          if not gd_src:
+              raise RuntimeError("gd.so not found inside extracted Termux php-gd package")
+          gd_dst = os.path.join("work/jni", "libphp_gd.so")
+          shutil.copy2(os.path.realpath(gd_src), gd_dst)
+          os.chmod(gd_dst, 0o755)
+          print(f"Included GD extension from {gd_src} as libphp_gd.so")
+
           all_elfs = [os.path.join("work/jni", f) for f in sorted(os.listdir("work/jni")) if f.endswith(".so")]
           for elf in all_elfs:
               fname = os.path.basename(elf)
@@ -181,5 +198,5 @@ jobs:
           if gh release view php-arm64 --repo "${GH_REPO}" >/dev/null 2>&1; then
             gh release upload php-arm64 libphp.so php-arm64-libs.tar.gz --repo "${GH_REPO}" --clobber
           else
-            gh release create php-arm64 libphp.so php-arm64-libs.tar.gz --repo "${GH_REPO}" --title "PHP arm64-v8a" --notes "Native Android Bionic PHP binary and libraries for arm64-v8a"
+            gh release create php-arm64 libphp.so php-arm64-libs.tar.gz --repo "${GH_REPO}" --title "PHP arm64-v8a" --notes "Native Android Bionic PHP + GD binary and libraries for arm64-v8a"
           fi
