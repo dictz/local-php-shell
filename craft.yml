@@ -1,0 +1,4 @@
+php-version: 8.5
+sapi:
+  - cli
+extensions: "bcmath,ctype,curl,dom,exif,fileinfo,filter,gd,iconv,mbregex,mbstring,mysqli,mysqlnd,opcache,openssl,pdo,pdo_mysql,pdo_sqlite,phar,session,simplexml,sockets,sqlite3,tokenizer,xml,xmlreader,xmlwriter,zip,zlib"

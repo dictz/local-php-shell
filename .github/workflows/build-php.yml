@@ -1,0 +1,67 @@
+name: Build PHP arm64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  php:
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_API: "24"
+      NDK_VERSION: "r27c"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake bison curl flex g++ git jq libtool make pkg-config re2c unzip xz-utils
+
+      - name: Setup Android NDK
+        run: |
+          curl -fsSL -o /tmp/android-ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          unzip -q /tmp/android-ndk.zip -d /opt
+          rm -f /tmp/android-ndk.zip
+          NDK_HOME="/opt/android-ndk-${NDK_VERSION}"
+          TOOLCHAIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64"
+          echo "ANDROID_NDK_HOME=${NDK_HOME}" >> "$GITHUB_ENV"
+          echo "CC=${TOOLCHAIN}/bin/aarch64-linux-android${ANDROID_API}-clang" >> "$GITHUB_ENV"
+          echo "CXX=${TOOLCHAIN}/bin/aarch64-linux-android${ANDROID_API}-clang++" >> "$GITHUB_ENV"
+          echo "AR=${TOOLCHAIN}/bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB=${TOOLCHAIN}/bin/llvm-ranlib" >> "$GITHUB_ENV"
+          echo "STRIP=${TOOLCHAIN}/bin/llvm-strip" >> "$GITHUB_ENV"
+          echo "${TOOLCHAIN}/bin" >> "$GITHUB_PATH"
+
+      - name: Download static-php-cli (spc)
+        run: |
+          curl -fsSL -o spc.tar.gz "https://dl.static-php.dev/static-php-cli/common/spc-linux-x86_64.tar.gz"
+          tar -xzf spc.tar.gz
+          chmod +x spc
+          rm -f spc.tar.gz
+
+      - name: Build static PHP CLI for arm64-v8a
+        run: |
+          ./spc doctor --auto-fix
+          ./spc craft
+          cp buildroot/bin/php libphp.so
+          "${STRIP}" --strip-unneeded libphp.so || true
+
+      - name: Upload libphp.so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libphp-arm64-v8a
+          path: libphp.so
+
+      - name: Publish libphp.so to php-arm64 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view php-arm64 >/dev/null 2>&1; then
+            gh release upload php-arm64 libphp.so --clobber
+          else
+            gh release create php-arm64 libphp.so --title "PHP arm64-v8a" --notes "Static PHP 8.5 CLI binary for arm64-v8a"
+          fi
