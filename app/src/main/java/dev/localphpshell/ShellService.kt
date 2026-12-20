@@ -50,6 +50,12 @@ class ShellService : Service() {
     private var phpProcess: Process? = null
     @Volatile
     private var currentConfig: AppConfig? = null
+    @Volatile
+    private var activeRootPath: String? = null
+    @Volatile
+    private var activePort: Int = 0
+    @Volatile
+    private var activeEntry: String = "app.php"
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -59,22 +65,36 @@ class ShellService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        intent?.getStringExtra(EXTRA_ROOT_DIR)?.takeIf { it.isNotBlank() }?.let { incomingRoot ->
+        val incomingRoot = intent?.getStringExtra(EXTRA_ROOT_DIR)?.takeIf { it.isNotBlank() }
+        if (incomingRoot != null) {
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_ROOT_DIR, incomingRoot)
                 .apply()
         }
 
-        when (intent?.action) {
+        val action = intent?.action ?: ACTION_START
+        when (action) {
             ACTION_STOP -> {
                 stopPhp()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_START, ACTION_RESTART, null -> {
+            ACTION_START -> {
+                val targetRoot = incomingRoot
+                    ?: getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_ROOT_DIR, null)
+                val running = phpProcess
+                val cfg = currentConfig
+                if (running != null && running.isAlive && cfg != null && targetRoot == activeRootPath && activePort > 0) {
+                    emitReady(activePort, activeEntry, cfg)
+                    return START_STICKY
+                }
                 startForeground(NOTIFICATION_ID, buildNotification("Запуск локального PHP-сервера...", null))
+                executor.execute { restartServer() }
+            }
+            ACTION_RESTART -> {
+                startForeground(NOTIFICATION_ID, buildNotification("Перезапуск локального PHP-сервера...", null))
                 executor.execute { restartServer() }
             }
         }
@@ -154,7 +174,7 @@ class ShellService : Service() {
             command.add(routerFile.absolutePath)
         }
 
-        val logFile = File(tmpDir, "php_stderr.log")
+        val logFile = File(rootDir, "php_server.log")
         val process = try {
             ProcessBuilder(command)
                 .directory(docRoot)
@@ -173,7 +193,7 @@ class ShellService : Service() {
 
         phpProcess = process
 
-        if (!waitForPort("127.0.0.1", port, 6000L, process)) {
+        if (!waitForHttp("127.0.0.1", port, 6000L, process)) {
             val tail = if (logFile.exists()) {
                 logFile.readLines().takeLast(15).joinToString("\n")
             } else {
@@ -184,7 +204,10 @@ class ShellService : Service() {
         }
 
         val cleanEntry = config.entry.trimStart('/')
-        val localUrl = "http://127.0.0.1:$port/$cleanEntry"
+        activeRootPath = rootPath
+        activePort = port
+        activeEntry = cleanEntry
+
         val lanUrl = if (config.lan) {
             findLocalIpv4()?.let { ip -> "http://$ip:$port/$cleanEntry" }
         } else {
@@ -193,7 +216,11 @@ class ShellService : Service() {
 
         val subtitle = lanUrl ?: rootDir.absolutePath
         updateNotification(buildNotification(subtitle, lanUrl))
+        emitReady(port, cleanEntry, config)
+    }
 
+    private fun emitReady(port: Int, cleanEntry: String, config: AppConfig) {
+        val localUrl = "http://127.0.0.1:$port/$cleanEntry"
         sendBroadcast(
             Intent(ACTION_SERVER_READY).apply {
                 setPackage(packageName)
@@ -235,6 +262,8 @@ class ShellService : Service() {
     }
 
     private fun stopPhp() {
+        activeRootPath = null
+        activePort = 0
         val proc = phpProcess ?: return
         phpProcess = null
         try {
@@ -246,7 +275,7 @@ class ShellService : Service() {
         }
     }
 
-    private fun waitForPort(host: String, port: Int, timeoutMs: Long, process: Process): Boolean {
+    private fun waitForHttp(host: String, port: Int, timeoutMs: Long, process: Process): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (!process.isAlive) {
@@ -254,11 +283,18 @@ class ShellService : Service() {
             }
             try {
                 Socket().use { socket ->
-                    socket.connect(InetSocketAddress(host, port), 150)
-                    return process.isAlive
+                    socket.connect(InetSocketAddress(host, port), 200)
+                    socket.soTimeout = 400
+                    val req = "HEAD / HTTP/1.0\r\nHost: $host:$port\r\nConnection: close\r\n\r\n"
+                    socket.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+                    socket.getOutputStream().flush()
+                    val firstByte = socket.getInputStream().read()
+                    if (firstByte != -1 && process.isAlive) {
+                        return true
+                    }
                 }
             } catch (_: Exception) {
-                Thread.sleep(80)
+                Thread.sleep(100)
             }
         }
         return false
