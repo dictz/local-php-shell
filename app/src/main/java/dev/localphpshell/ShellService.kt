@@ -1,5 +1,6 @@
 package dev.localphpshell
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,9 +9,12 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import java.io.BufferedReader
 import java.io.File
@@ -57,6 +61,7 @@ class ShellService : Service() {
     private var isStopping: Boolean = false
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -417,17 +422,46 @@ class ShellService : Service() {
 
     private fun isWakeLockHeld(): Boolean = wakeLock?.isHeld == true
 
+    @SuppressLint("BatteryLife", "WakelockTimeout")
     private fun toggleWakeLock() {
         if (isWakeLockHeld()) {
             releaseWakeLock()
-        } else {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            val wl = wakeLock ?: pm.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "LocalPhpShell::ServerWakeLock"
-            ).apply { setReferenceCounted(false) }
-            wakeLock = wl
-            runCatching { wl.acquire() }
+            return
+        }
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val wl = wakeLock ?: pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "LocalPhpShell::ServerWakeLock"
+        ).apply { setReferenceCounted(false) }
+        wakeLock = wl
+        runCatching { wl.acquire() }
+
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (wm != null) {
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            val wfl = wifiLock ?: wm.createWifiLock(mode, "LocalPhpShell::WifiLock")
+                .apply { setReferenceCounted(false) }
+            wifiLock = wfl
+            runCatching {
+                if (!wfl.isHeld) wfl.acquire()
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+            !pm.isIgnoringBatteryOptimizations(packageName)
+        ) {
+            runCatching {
+                val batteryIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(batteryIntent)
+            }
         }
     }
 
@@ -435,6 +469,11 @@ class ShellService : Service() {
         runCatching {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()
+            }
+        }
+        runCatching {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
             }
         }
     }
@@ -526,7 +565,8 @@ class ShellService : Service() {
             wlIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val wlLabel = if (isWakeLockHeld()) "Release wakelock" else "Acquire wakelock"
+        val held = isWakeLockHeld()
+        val wlLabel = if (held) "Release wakelock" else "Acquire wakelock"
 
         val repostIntent = Intent(this, ShellService::class.java).setAction(ACTION_REPOST_NOTIFICATION)
         val deletePending = PendingIntent.getService(
@@ -538,7 +578,7 @@ class ShellService : Service() {
 
         val displayTitle = title.ifBlank { "MyApp" }
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle(displayTitle)
             .setOngoing(true)
@@ -549,7 +589,12 @@ class ShellService : Service() {
             .setDeleteIntent(deletePending)
             .addAction(0, "Exit", exitPending)
             .addAction(0, wlLabel, wlPending)
-            .build()
+
+        if (held) {
+            builder.setContentText("Wake lock held")
+        }
+
+        return builder.build()
     }
 
     private fun updateNotification(title: String) {
