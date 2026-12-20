@@ -193,17 +193,23 @@ class ShellService : Service() {
 
         phpProcess = process
 
-        if (!waitForHttp("127.0.0.1", port, 6000L, process)) {
+        val cleanEntry = config.entry.trimStart('/')
+        val probe = waitForHttp("127.0.0.1", port, cleanEntry, 6000L, process)
+        if (!probe.ok) {
             val tail = if (logFile.exists()) {
                 logFile.readLines().takeLast(15).joinToString("\n")
             } else {
                 ""
             }
-            sendError("Не запустился PHP на порту $port\n$tail".trim(), rootDir)
+            val procState = if (process.isAlive) {
+                "alive=true"
+            } else {
+                "alive=false exit=${runCatching { process.exitValue() }.getOrNull()}"
+            }
+            sendError("Не запустился PHP на порту $port ($procState, ${probe.detail})\n$tail".trim(), rootDir)
             return
         }
 
-        val cleanEntry = config.entry.trimStart('/')
         activeRootPath = rootPath
         activePort = port
         activeEntry = cleanEntry
@@ -275,29 +281,38 @@ class ShellService : Service() {
         }
     }
 
-    private fun waitForHttp(host: String, port: Int, timeoutMs: Long, process: Process): Boolean {
+    private fun waitForHttp(
+        host: String,
+        port: Int,
+        entry: String,
+        timeoutMs: Long,
+        process: Process
+    ): ProbeResult {
         val deadline = System.currentTimeMillis() + timeoutMs
+        var lastDetail = "timeout"
         while (System.currentTimeMillis() < deadline) {
             if (!process.isAlive) {
-                return false
+                return ProbeResult(false, "process_exited")
             }
             try {
                 Socket().use { socket ->
-                    socket.connect(InetSocketAddress(host, port), 200)
-                    socket.soTimeout = 400
-                    val req = "HEAD / HTTP/1.0\r\nHost: $host:$port\r\nConnection: close\r\n\r\n"
+                    socket.connect(InetSocketAddress(host, port), 250)
+                    socket.soTimeout = 1000
+                    val req = "GET /$entry HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\n\r\n"
                     socket.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
                     socket.getOutputStream().flush()
-                    val firstByte = socket.getInputStream().read()
-                    if (firstByte != -1 && process.isAlive) {
-                        return true
+                    val statusLine = socket.getInputStream().bufferedReader(Charsets.US_ASCII).readLine()
+                    if (!statusLine.isNullOrEmpty() && process.isAlive) {
+                        return ProbeResult(true, statusLine)
                     }
+                    lastDetail = "empty_response"
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                lastDetail = "${e.javaClass.simpleName}: ${e.message}"
                 Thread.sleep(100)
             }
         }
-        return false
+        return ProbeResult(false, lastDetail)
     }
 
     private fun findFreePort(): Int {
@@ -461,6 +476,8 @@ class ShellService : Service() {
     private fun updateNotification(notification: Notification) {
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification)
     }
+
+    private data class ProbeResult(val ok: Boolean, val detail: String)
 
     private data class AppConfig(
         val dir: String,
