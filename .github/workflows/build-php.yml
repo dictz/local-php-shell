@@ -22,17 +22,43 @@ jobs:
           import re
           import shutil
           import subprocess
-          import urllib.request
           from collections import deque
 
-          REPO = "https://packages-cf.termux.dev/apt/termux-main"
-          PACKAGES_URL = f"{REPO}/dists/stable/main/binary-aarch64/Packages"
+          MIRRORS = [
+              "https://packages.termux.dev/apt/termux-main",
+              "https://mirror.fcix.net/termux/termux-main",
+              "https://ftp.fau.de/termux/termux-main",
+              "https://mirrors.tuna.tsinghua.edu.cn/termux/apt/termux-main",
+          ]
+
           os.makedirs("work/debs", exist_ok=True)
           os.makedirs("work/root", exist_ok=True)
           os.makedirs("work/jni", exist_ok=True)
 
-          print("Downloading Termux Packages index...")
-          raw = urllib.request.urlopen(PACKAGES_URL, timeout=60).read().decode("utf-8", "replace")
+          def curl_download(url, dest):
+              subprocess.run(
+                  ["curl", "-fSL", "--retry", "3", "-A", "termux-apt/1.0", "-o", dest, url],
+                  check=True,
+              )
+
+          active_repo = None
+          index_path = "work/Packages"
+          for mirror in MIRRORS:
+              url = f"{mirror}/dists/stable/main/binary-aarch64/Packages"
+              print(f"Trying mirror: {mirror}")
+              try:
+                  curl_download(url, index_path)
+                  active_repo = mirror
+                  break
+              except subprocess.CalledProcessError as e:
+                  print(f"Mirror failed ({e}), trying next...")
+
+          if not active_repo:
+              raise RuntimeError("Could not download Termux Packages index from any mirror")
+
+          print(f"Using mirror: {active_repo}")
+          with open(index_path, "r", encoding="utf-8", errors="replace") as fh:
+              raw = fh.read()
 
           pkgs = {}
           for block in raw.strip().split("\n\n"):
@@ -72,10 +98,10 @@ jobs:
                   continue
               seen.add(name)
               info = pkgs[name]
-              deb_url = f"{REPO}/{info['Filename']}"
+              deb_url = f"{active_repo}/{info['Filename']}"
               deb_path = os.path.join("work/debs", os.path.basename(info["Filename"]))
               print(f"Fetching {name}...")
-              urllib.request.urlretrieve(deb_url, deb_path)
+              curl_download(deb_url, deb_path)
               subprocess.run(["dpkg-deb", "-x", deb_path, "work/root"], check=True)
               for d in parse_deps(info.get("Depends", "")):
                   if d not in seen:
@@ -87,7 +113,6 @@ jobs:
               raise RuntimeError("bin/php not found in extracted Termux packages")
 
           lib_dir = os.path.join(prefix, "lib")
-          # Map every real ELF shared object and all symlink aliases to a flat lib*.so name
           alias_to_flat = {}
           flat_files = {}
 
@@ -116,7 +141,6 @@ jobs:
           shutil.copy2(php_bin, php_dst)
           os.chmod(php_dst, 0o755)
 
-          # Rewrite NEEDED entries and SONAMEs so Android's linker finds every lib*.so in nativeLibraryDir
           all_elfs = [os.path.join("work/jni", f) for f in sorted(os.listdir("work/jni")) if f.endswith(".so")]
           for elf in all_elfs:
               fname = os.path.basename(elf)
