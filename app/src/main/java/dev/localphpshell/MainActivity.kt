@@ -32,6 +32,7 @@ class MainActivity : AppCompatActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var activePort: Int = 0
     private var pendingFolderPick: Boolean = false
+    private var clearHistoryAfterLoad: Boolean = false
 
     private val serverReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -44,8 +45,14 @@ class MainActivity : AppCompatActivity() {
                         setTitle(title)
                     }
                     if (port > 0) {
+                        val targetUrl = "http://127.0.0.1:$port/$entry"
+                        val alreadyLoaded = (activePort == port &&
+                            webView.url?.startsWith("http://127.0.0.1:$port/") == true)
                         activePort = port
-                        webView.loadUrl("http://127.0.0.1:$port/$entry")
+                        if (!alreadyLoaded) {
+                            clearHistoryAfterLoad = true
+                            webView.loadUrl(targetUrl)
+                        }
                     }
                 }
                 ShellService.ACTION_SERVER_ERROR -> {
@@ -135,6 +142,14 @@ class MainActivity : AppCompatActivity() {
                     val host = uri.host ?: ""
                     return host != "127.0.0.1" && host != "localhost"
                 }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (clearHistoryAfterLoad && url != null && url.startsWith("http://127.0.0.1:")) {
+                        clearHistoryAfterLoad = false
+                        view?.clearHistory()
+                    }
+                }
             }
             webChromeClient = object : WebChromeClient() {
                 override fun onShowFileChooser(
@@ -164,10 +179,18 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (webView.canGoBack()) {
-                    webView.goBack()
-                } else {
-                    finish()
+                    val list = webView.copyBackForwardList()
+                    val prevUrl = if (list.currentIndex > 0) {
+                        list.getItemAtIndex(list.currentIndex - 1)?.url
+                    } else {
+                        null
+                    }
+                    if (prevUrl != null && prevUrl.startsWith("http://127.0.0.1:")) {
+                        webView.goBack()
+                        return
+                    }
                 }
+                moveTaskToBack(true)
             }
         })
 
@@ -249,7 +272,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startShellService(rootPath: String, action: String) {
-        showStatusHtml("Starting Server", "Starting local PHP server...")
         val serviceIntent = Intent(this, ShellService::class.java)
             .setAction(action)
             .putExtra(ShellService.EXTRA_ROOT_DIR, rootPath)
