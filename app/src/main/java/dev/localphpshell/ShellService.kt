@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
@@ -13,158 +14,256 @@ import java.io.File
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
-import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class ShellService : Service() {
 
+    companion object {
+        const val ACTION_START = "dev.localphpshell.action.START"
+        const val ACTION_RESTART = "dev.localphpshell.action.RESTART"
+        const val ACTION_STOP = "dev.localphpshell.action.STOP"
+
+        const val ACTION_STATUS = "dev.localphpshell.action.STATUS"
+        const val EXTRA_URL = "url"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_FULLSCREEN = "fullscreen"
+        const val EXTRA_THEME = "theme"
+        const val EXTRA_ALLOW_EXTERNAL = "allow_external"
+        const val EXTRA_ERROR = "error"
+
+        const val PREFS_NAME = "local_php_shell"
+        const val KEY_ROOT_DIR = "root_dir"
+
+        private const val CHANNEL_ID = "local_php_shell_channel"
+        private const val NOTIFICATION_ID = 1001
+    }
+
+    private val executor = Executors.newSingleThreadExecutor()
+    @Volatile
     private var phpProcess: Process? = null
-    private var workerThread: Thread? = null
+    @Volatile
+    private var currentConfig: AppConfig? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        ensureChannel()
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val rootDir = intent?.getStringExtra(EXTRA_ROOT_DIR)
-            ?: prefs.getString(KEY_ROOT_DIR, null)
-
-        if (rootDir.isNullOrBlank()) {
-            sendError("Корневая папка не выбрана")
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopPhp()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_START, ACTION_RESTART, null -> {
+                startForeground(NOTIFICATION_ID, buildNotification("Запуск локального PHP-сервера...", null))
+                executor.execute { restartServer() }
+            }
         }
-
-        startForeground(NOTIFICATION_ID, buildNotification("Запуск PHP…", null))
-        restartServer(rootDir)
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onDestroy() {
-        stopPhpProcess()
+        stopPhp()
+        executor.shutdownNow()
         super.onDestroy()
     }
 
-    private fun restartServer(rootDirPath: String) {
-        stopPhpProcess()
-        workerThread = Thread {
-            try {
-                val rootDir = File(rootDirPath).canonicalFile
-                if (!rootDir.isDirectory) {
-                    sendError("Папка не найдена: $rootDirPath")
-                    return@Thread
+    private fun restartServer() {
+        stopPhp()
+
+        val rootPath = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ROOT_DIR, null)
+        if (rootPath.isNullOrBlank()) {
+            sendError("Корневая папка не выбрана.")
+            return
+        }
+
+        val rootDir = File(rootPath)
+        if (!rootDir.exists() || !rootDir.isDirectory) {
+            sendError("Папка не найдена: $rootPath")
+            return
+        }
+
+        val appIni = File(rootDir, "app.ini")
+        if (!appIni.exists()) {
+            appIni.writeText(defaultAppIni())
+        }
+
+        val config = parseAppIni(appIni)
+        currentConfig = config
+
+        val docRoot = resolveDocRoot(rootDir, config.dir)
+        if (docRoot == null || !docRoot.exists() || !docRoot.isDirectory) {
+            sendError("Не найдена папка проекта '${config.dir}' внутри $rootPath")
+            return
+        }
+
+        val entryFile = File(docRoot, config.entry)
+        if (!entryFile.exists() || !entryFile.isFile) {
+            sendError("Не найден стартовый файл '${config.entry}' в ${docRoot.absolutePath}")
+            return
+        }
+
+        val port = if (config.port in 1..65535) config.port else findFreePort()
+        val bindHost = if (config.lan) "0.0.0.0" else "127.0.0.1"
+
+        val phpBin = File(applicationInfo.nativeLibraryDir, "libphp.so")
+        if (!phpBin.exists()) {
+            sendError("Не найден встроенный бинарник PHP: ${phpBin.absolutePath}")
+            return
+        }
+
+        val tmpDir = File(cacheDir, "php_tmp").apply { mkdirs() }
+        val userPhpIni = ensureUserPhpIni(rootDir, tmpDir)
+        val routerFile = prepareRouterScript()
+
+        val command = mutableListOf(
+            phpBin.absolutePath,
+            "-c", userPhpIni.absolutePath,
+            "-d", "opcache.enable=0",
+            "-d", "opcache.enable_cli=0",
+            "-d", "opcache.lockfile_path=${tmpDir.absolutePath}",
+            "-S", "$bindHost:$port",
+            "-t", docRoot.absolutePath
+        )
+        if (config.dir == "." && routerFile != null) {
+            command.add(routerFile.absolutePath)
+        }
+
+        val logFile = File(tmpDir, "php_stderr.log")
+        val process = try {
+            ProcessBuilder(command)
+                .directory(docRoot)
+                .apply {
+                    environment()["TMPDIR"] = tmpDir.absolutePath
+                    environment()["TEMP"] = tmpDir.absolutePath
+                    environment()["TMP"] = tmpDir.absolutePath
                 }
+                .redirectErrorStream(true)
+                .redirectOutput(logFile)
+                .start()
+        } catch (e: Exception) {
+            sendError("Ошибка запуска PHP: ${e.message}")
+            return
+        }
 
-                val cfg = loadOrCreateConfig(rootDir)
-                val docRoot = resolveDocRoot(rootDir, cfg.dir)
-                    ?: run {
-                        sendError("Недопустимый параметр dir в app.ini: ${cfg.dir}")
-                        return@Thread
-                    }
-                if (!docRoot.isDirectory) {
-                    sendError("Не найдена папка проекта: ${docRoot.absolutePath}")
-                    return@Thread
-                }
+        phpProcess = process
 
-                val entryFile = File(docRoot, cfg.entry)
-                if (!entryFile.isFile) {
-                    sendError("Не найден стартовый файл: ${entryFile.absolutePath}")
-                    return@Thread
-                }
-
-                val port = if (cfg.port in 1..65535) cfg.port else findFreePort()
-                val bindHost = if (cfg.lan) "0.0.0.0" else "127.0.0.1"
-                val phpBin = File(applicationInfo.nativeLibraryDir, "libphp.so")
-                if (!phpBin.exists()) {
-                    sendError("Не найден бинарник ${phpBin.absolutePath}")
-                    return@Thread
-                }
-
-                val iniFile = preparePhpIni(rootDir)
-                val routerFile = prepareRouterScript()
-
-                val cmd = mutableListOf(
-                    phpBin.absolutePath,
-                    "-c", iniFile.absolutePath,
-                    "-S", "$bindHost:$port",
-                    "-t", docRoot.absolutePath,
-                    routerFile.absolutePath
-                )
-
-                val proc = ProcessBuilder(cmd)
-                    .directory(docRoot)
-                    .redirectErrorStream(true)
-                    .start()
-                phpProcess = proc
-
-                if (!waitForPort(port, 5000)) {
-                    val out = runCatching {
-                        proc.inputStream.bufferedReader().readText().takeLast(800)
-                    }.getOrDefault("")
-                    stopPhpProcess()
-                    sendError("PHP не запустился на порту $port\n$out")
-                    return@Thread
-                }
-
-                val localUrl = "http://127.0.0.1:$port/${cfg.entry.trimStart('/')}"
-                val lanUrl = if (cfg.lan) {
-                    findLanIpv4()?.let { ip -> "http://$ip:$port/${cfg.entry.trimStart('/')}" }
-                } else {
-                    null
-                }
-                val manager = getSystemService(NotificationManager::class.java)
-                manager.notify(
-                    NOTIFICATION_ID,
-                    buildNotification(rootDir.name, lanUrl ?: localUrl)
-                )
-
-                sendBroadcast(Intent(ACTION_SERVER_READY).apply {
-                    setPackage(packageName)
-                    putExtra(EXTRA_PORT, port)
-                    putExtra(EXTRA_URL, localUrl)
-                    putExtra(EXTRA_TITLE, cfg.title)
-                    putExtra(EXTRA_FULLSCREEN, cfg.fullscreen)
-                })
-            } catch (e: Exception) {
-                sendError("Ошибка запуска: ${e.message}")
+        if (!waitForPort("127.0.0.1", port, 4000L, process)) {
+            val tail = if (logFile.exists()) {
+                logFile.readLines().takeLast(12).joinToString("\n")
+            } else {
+                ""
             }
-        }.apply { start() }
+            sendError("Не запустился PHP на порту $port\n$tail".trim())
+            return
+        }
+
+        val cleanEntry = config.entry.trimStart('/')
+        val localUrl = "http://127.0.0.1:$port/$cleanEntry"
+        val lanUrl = if (config.lan) {
+            findLocalIpv4()?.let { ip -> "http://$ip:$port/$cleanEntry" }
+        } else {
+            null
+        }
+
+        val subtitle = lanUrl ?: rootDir.absolutePath
+        updateNotification(buildNotification(subtitle, lanUrl))
+
+        sendBroadcast(
+            Intent(ACTION_STATUS).apply {
+                setPackage(packageName)
+                putExtra(EXTRA_URL, localUrl)
+                putExtra(EXTRA_TITLE, config.title)
+                putExtra(EXTRA_FULLSCREEN, config.fullscreen)
+                putExtra(EXTRA_THEME, config.theme)
+                putExtra(EXTRA_ALLOW_EXTERNAL, config.allowExternalLinks)
+            }
+        )
     }
 
-    private fun stopPhpProcess() {
-        val proc = phpProcess
+    private fun ensureUserPhpIni(rootDir: File, tmpDir: File): File {
+        val targetIni = File(rootDir, "php.ini")
+        if (!targetIni.exists()) {
+            val rawTemplate = try {
+                assets.open("php.ini").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } catch (_: Exception) {
+                defaultPhpIniTemplate()
+            }
+            val rendered = rawTemplate.replace("__TMP_DIR__", tmpDir.absolutePath)
+            targetIni.writeText(rendered, Charsets.UTF_8)
+        }
+        return targetIni
+    }
+
+    private fun prepareRouterScript(): File? {
+        return try {
+            val out = File(filesDir, "router.php")
+            assets.open("router.php").use { input ->
+                out.outputStream().use { output -> input.copyTo(output) }
+            }
+            out
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun stopPhp() {
+        val proc = phpProcess ?: return
         phpProcess = null
-        if (proc != null) {
+        try {
             proc.destroy()
             if (!proc.waitFor(1, TimeUnit.SECONDS)) {
                 proc.destroyForcibly()
             }
+        } catch (_: Exception) {
         }
-        workerThread?.interrupt()
-        workerThread = null
     }
 
-    private fun loadOrCreateConfig(rootDir: File): AppConfig {
-        val ini = File(rootDir, "app.ini")
-        if (!ini.exists()) {
-            ini.writeText(
-                "[app]\n" +
-                "dir = myapp\n" +
-                "entry = app.php\n" +
-                "lan = false\n" +
-                "port = 8080\n" +
-                "title = MyApp\n" +
-                "fullscreen = false\n" +
-                "theme = auto\n" +
-                "allow_external_links = false\n"
-            )
+    private fun waitForPort(host: String, port: Int, timeoutMs: Long, process: Process): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (!process.isAlive) {
+                return false
+            }
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(host, port), 150)
+                    return true
+                }
+            } catch (_: Exception) {
+                Thread.sleep(80)
+            }
         }
+        return false
+    }
+
+    private fun findFreePort(): Int {
+        java.net.ServerSocket(0).use { return it.localPort }
+    }
+
+    private fun resolveDocRoot(rootDir: File, dirValue: String): File? {
+        val trimmed = dirValue.trim().ifEmpty { "myapp" }
+        if (trimmed == ".") return rootDir
+        if (trimmed.startsWith("/") || trimmed.contains("..")) return null
+        val rootCanonical = rootDir.canonicalFile
+        val targetCanonical = File(rootCanonical, trimmed).canonicalFile
+        return if (targetCanonical.path.startsWith(rootCanonical.path)) targetCanonical else null
+    }
+
+    private fun parseAppIni(file: File): AppConfig {
         val map = mutableMapOf<String, String>()
-        ini.readLines().forEach { raw ->
-            val line = raw.trim()
+        file.forEachLine(Charsets.UTF_8) { rawLine ->
+            val line = rawLine.trim()
             if (line.isEmpty() || line.startsWith("#") || line.startsWith(";") || line.startsWith("[")) {
-                return@forEach
+                return@forEachLine
             }
             val eq = line.indexOf('=')
             if (eq > 0) {
@@ -174,95 +273,95 @@ class ShellService : Service() {
             }
         }
         return AppConfig(
-            dir = map["dir"].orEmpty().ifBlank { "myapp" },
-            entry = map["entry"].orEmpty().ifBlank { "app.php" },
+            dir = map["dir"] ?: "myapp",
+            entry = map["entry"] ?: "app.php",
             lan = map["lan"].equals("true", ignoreCase = true) || map["lan"] == "1",
             port = map["port"]?.toIntOrNull() ?: 8080,
-            title = map["title"].orEmpty().ifBlank { "MyApp" },
-            fullscreen = map["fullscreen"].equals("true", ignoreCase = true) || map["fullscreen"] == "1"
+            title = map["title"]?.ifEmpty { "MyApp" } ?: "MyApp",
+            fullscreen = map["fullscreen"].equals("true", ignoreCase = true) || map["fullscreen"] == "1",
+            theme = map["theme"] ?: "auto",
+            allowExternalLinks = map["allow_external_links"].equals("true", ignoreCase = true)
         )
     }
 
-    private fun resolveDocRoot(rootDir: File, dirValue: String): File? {
-        if (dirValue.startsWith("/") || dirValue.contains("..")) return null
-        val target = if (dirValue == ".") rootDir else File(rootDir, dirValue).canonicalFile
-        return if (target == rootDir || target.path.startsWith(rootDir.path + File.separator)) {
-            target
-        } else {
+    private fun defaultAppIni(): String = """
+        [app]
+        dir = myapp
+        entry = app.php
+        lan = false
+        port = 8080
+        title = MyApp
+        fullscreen = false
+        theme = auto
+        allow_external_links = false
+    """.trimIndent() + "\n"
+
+    private fun defaultPhpIniTemplate(): String = """
+        [PHP]
+        memory_limit = 256M
+        post_max_size = 64M
+        upload_max_filesize = 64M
+        sys_temp_dir = "__TMP_DIR__"
+        upload_tmp_dir = "__TMP_DIR__"
+        error_log = "__TMP_DIR__/php_errors.log"
+        log_errors = On
+        display_errors = Off
+
+        [Date]
+        date.timezone = Europe/Moscow
+
+        [Session]
+        session.save_handler = files
+        session.save_path = "__TMP_DIR__"
+
+        [opcache]
+        opcache.enable = 0
+        opcache.enable_cli = 0
+        opcache.lockfile_path = "__TMP_DIR__"
+    """.trimIndent() + "\n"
+
+    private fun findLocalIpv4(): String? {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (addr in iface.inetAddresses) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        return addr.hostAddress
+                    }
+                }
+            }
+            null
+        } catch (_: Exception) {
             null
         }
     }
 
-    private fun preparePhpIni(rootDir: File): File {
-        val custom = File(rootDir, "php.ini")
-        if (custom.isFile) return custom
-        val tmpDir = File(cacheDir, "php_tmp").apply { mkdirs() }
-        val template = assets.open("php.ini").bufferedReader().use { it.readText() }
-        val out = File(filesDir, "php.ini")
-        out.writeText(template.replace("__TMP_DIR__", tmpDir.absolutePath))
-        return out
-    }
-
-    private fun prepareRouterScript(): File {
-        val out = File(filesDir, "router.php")
-        assets.open("router.php").use { input ->
-            out.outputStream().use { output -> input.copyTo(output) }
-        }
-        return out
-    }
-
-    private fun findFreePort(): Int = ServerSocket(0).use { it.localPort }
-
-    private fun waitForPort(port: Int, timeoutMs: Long): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                Socket().use { s ->
-                    s.connect(InetSocketAddress("127.0.0.1", port), 150)
-                    return true
-                }
-            } catch (_: Exception) {
-                Thread.sleep(100)
-            }
-        }
-        return false
-    }
-
-    private fun findLanIpv4(): String? {
-        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
-        for (nif in interfaces) {
-            if (!nif.isUp || nif.isLoopback) continue
-            for (addr in nif.inetAddresses) {
-                if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                    return addr.hostAddress
-                }
-            }
-        }
-        return null
-    }
-
     private fun sendError(message: String) {
-        sendBroadcast(Intent(ACTION_SERVER_ERROR).apply {
-            setPackage(packageName)
-            putExtra(EXTRA_ERROR, message)
-        })
+        updateNotification(buildNotification("Ошибка запуска PHP", null))
+        sendBroadcast(
+            Intent(ACTION_STATUS).apply {
+                setPackage(packageName)
+                putExtra(EXTRA_ERROR, message)
+            }
+        )
     }
 
-    private fun ensureChannel() {
+    private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Local PHP Server",
+                "Локальный PHP-сервер",
                 NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(title: String, subtitle: String?): Notification {
+    private fun buildNotification(text: String, lanUrl: String?): Notification {
         val pickIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra(MainActivity.EXTRA_PICK_FOLDER, true)
+            putExtra("pick_folder", true)
         }
         val pickPending = PendingIntent.getActivity(
             this,
@@ -272,7 +371,7 @@ class ShellService : Service() {
         )
 
         val restartIntent = Intent(this, ShellService::class.java).apply {
-            action = ACTION_START
+            action = ACTION_RESTART
         }
         val restartPending = PendingIntent.getService(
             this,
@@ -281,14 +380,19 @@ class ShellService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val contentText = if (lanUrl != null) "Wi-Fi: $lanUrl" else text
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_manage)
-            .setContentTitle(title)
-            .setContentText(subtitle ?: "Локальный сервер активен")
+            .setContentTitle(currentConfig?.title ?: "Local PHP Shell")
+            .setContentText(contentText)
             .setOngoing(true)
-            .addAction(0, "Сменить папку", pickPending)
-            .addAction(0, "Перезапустить", restartPending)
+            .addAction(android.R.drawable.ic_menu_compass, "Сменить папку", pickPending)
+            .addAction(android.R.drawable.ic_popup_sync, "Перезапустить", restartPending)
             .build()
+    }
+
+    private fun updateNotification(notification: Notification) {
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification)
     }
 
     private data class AppConfig(
@@ -297,24 +401,8 @@ class ShellService : Service() {
         val lan: Boolean,
         val port: Int,
         val title: String,
-        val fullscreen: Boolean
+        val fullscreen: Boolean,
+        val theme: String,
+        val allowExternalLinks: Boolean
     )
-
-    companion object {
-        const val PREFS_NAME = "local_php_shell_prefs"
-        const val KEY_ROOT_DIR = "root_dir"
-        const val CHANNEL_ID = "local_php_shell_channel"
-        const val NOTIFICATION_ID = 101
-
-        const val ACTION_START = "dev.localphpshell.START"
-        const val ACTION_SERVER_READY = "dev.localphpshell.SERVER_READY"
-        const val ACTION_SERVER_ERROR = "dev.localphpshell.SERVER_ERROR"
-
-        const val EXTRA_ROOT_DIR = "root_dir"
-        const val EXTRA_PORT = "port"
-        const val EXTRA_URL = "url"
-        const val EXTRA_TITLE = "title"
-        const val EXTRA_FULLSCREEN = "fullscreen"
-        const val EXTRA_ERROR = "error"
-    }
 }
