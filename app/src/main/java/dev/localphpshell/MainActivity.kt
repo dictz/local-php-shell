@@ -1074,7 +1074,7 @@ class MainActivity : AppCompatActivity() {
                     url = url,
                     userAgent = webView?.settings?.userAgentString,
                     contentDisposition = null,
-                    mimeType = null,
+                    mimetype = null,
                     explicitName = downloadAttr.takeIf { it.isNotBlank() }
                 )
             }
