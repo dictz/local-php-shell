@@ -34,8 +34,7 @@ data class AppConfig(
     val port: Int = 8080,
     val title: String = "MyApp",
     val fullscreen: Boolean = false,
-    val theme: String = "auto",
-    val allowExternalLinks: Boolean = false
+    val allowExternalLinks: Boolean = true
 )
 
 class ShellService : Service() {
@@ -56,6 +55,15 @@ class ShellService : Service() {
 
     @Volatile
     private var currentTitle: String = "MyApp"
+
+    @Volatile
+    private var currentFullscreen: Boolean = false
+
+    @Volatile
+    private var currentAllowExternalLinks: Boolean = true
+
+    @Volatile
+    private var currentLanEnabled: Boolean = false
 
     @Volatile
     private var isStopping: Boolean = false
@@ -117,7 +125,13 @@ class ShellService : Service() {
                     currentRootPath == rootPath && currentPort > 0
                 ) {
                     updateNotification(currentTitle)
-                    sendReady(currentPort, currentEntry, currentTitle)
+                    sendReady(
+                        currentPort,
+                        currentEntry,
+                        currentTitle,
+                        currentFullscreen,
+                        currentAllowExternalLinks
+                    )
                     return START_STICKY
                 }
                 executor.execute { startServer(rootPath) }
@@ -150,6 +164,16 @@ class ShellService : Service() {
 
         val config = parseAppIni(appIni)
         currentTitle = config.title
+        currentFullscreen = config.fullscreen
+        currentAllowExternalLinks = config.allowExternalLinks
+        currentLanEnabled = config.lan
+        if (isWakeLockHeld()) {
+            if (config.lan) {
+                acquireWifiLock()
+            } else {
+                releaseWifiLock()
+            }
+        }
         updateNotification(currentTitle)
 
         val docRoot = resolveDocRoot(rootDir, config.dir)
@@ -158,10 +182,11 @@ class ShellService : Service() {
             return
         }
 
-        val cleanEntry = config.entry.trimStart('/').ifEmpty { "app.php" }
-        val entryFile = File(docRoot, cleanEntry)
+        val cleanEntry = config.entry.trim().trimStart('/').ifEmpty { "app.php" }
+        val entryPathOnly = cleanEntry.substringBefore('?').substringBefore('#').ifEmpty { "app.php" }
+        val entryFile = File(docRoot, entryPathOnly)
         if (!entryFile.exists()) {
-            sendError(rootDir, "Entry file '$cleanEntry' not found in ${docRoot.absolutePath}")
+            sendError(rootDir, "Entry file '$entryPathOnly' not found in ${docRoot.absolutePath}")
             return
         }
 
@@ -219,7 +244,7 @@ class ShellService : Service() {
             currentRootPath = rootPath
             currentEntry = cleanEntry
 
-            val probe = waitForHttp(port, cleanEntry, proc, 6000L)
+            val probe = waitForHttp(port, entryPathOnly, proc, 6000L)
             if (!probe.ok) {
                 val tail = runCatching {
                     logFile.readLines(Charsets.UTF_8).takeLast(12).joinToString("\n")
@@ -245,7 +270,7 @@ class ShellService : Service() {
             runCatching { File(rootDir, "last_error.txt").delete() }
             writeIpInfoFile(rootDir, port, cleanEntry, config.lan)
             updateNotification(currentTitle)
-            sendReady(port, cleanEntry, currentTitle)
+            sendReady(port, cleanEntry, currentTitle, config.fullscreen, config.allowExternalLinks)
         } catch (e: Exception) {
             sendError(rootDir, "Failed to start PHP: ${e.message ?: e.javaClass.simpleName}")
         }
@@ -293,8 +318,7 @@ class ShellService : Service() {
         port = 8080
         title = MyApp
         fullscreen = false
-        theme = auto
-        allow_external_links = false
+        allow_external_links = true
     """.trimIndent() + "\n"
 
     private fun defaultPhpIni(): String = """
@@ -343,6 +367,10 @@ class ShellService : Service() {
         val isLan = lanVal == "true" || lanVal == "1" || lanVal == "yes"
         val portVal = map["port"]?.toIntOrNull()?.takeIf { it in 0..65535 } ?: 8080
         val titleVal = map["title"]?.takeIf { it.isNotBlank() } ?: "MyApp"
+        val allowExternal = when (map["allow_external_links"]?.lowercase()) {
+            "false", "0", "no" -> false
+            else -> true
+        }
         return AppConfig(
             dir = map["dir"]?.takeIf { it.isNotBlank() } ?: "myapp",
             entry = map["entry"]?.takeIf { it.isNotBlank() } ?: "app.php",
@@ -350,8 +378,7 @@ class ShellService : Service() {
             port = portVal,
             title = titleVal,
             fullscreen = map["fullscreen"]?.lowercase() in setOf("true", "1", "yes"),
-            theme = map["theme"]?.lowercase() ?: "auto",
-            allowExternalLinks = map["allow_external_links"]?.lowercase() in setOf("true", "1", "yes")
+            allowExternalLinks = allowExternal
         )
     }
 
@@ -376,7 +403,7 @@ class ShellService : Service() {
 
     private data class ProbeResult(val ok: Boolean, val reason: String)
 
-    private fun waitForHttp(port: Int, entry: String, proc: Process, timeoutMs: Long): ProbeResult {
+    private fun waitForHttp(port: Int, entryPath: String, proc: Process, timeoutMs: Long): ProbeResult {
         val deadline = System.currentTimeMillis() + timeoutMs
         var lastReason = "timeout"
         while (System.currentTimeMillis() < deadline) {
@@ -388,7 +415,7 @@ class ShellService : Service() {
                     socket.soTimeout = 1000
                     socket.connect(InetSocketAddress("127.0.0.1", port), 300)
                     val out = socket.getOutputStream()
-                    val req = "GET /$entry HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+                    val req = "GET /$entryPath HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
                     out.write(req.toByteArray(Charsets.US_ASCII))
                     out.flush()
                     val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.US_ASCII))
@@ -436,20 +463,10 @@ class ShellService : Service() {
         wakeLock = wl
         runCatching { wl.acquire() }
 
-        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        if (wm != null) {
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            val wfl = wifiLock ?: wm.createWifiLock(mode, "LocalPhpShell::WifiLock")
-                .apply { setReferenceCounted(false) }
-            wifiLock = wfl
-            runCatching {
-                if (!wfl.isHeld) wfl.acquire()
-            }
+        if (currentLanEnabled) {
+            acquireWifiLock()
+        } else {
+            releaseWifiLock()
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
@@ -465,17 +482,37 @@ class ShellService : Service() {
         }
     }
 
+    private fun acquireWifiLock() {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            @Suppress("DEPRECATION")
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        val wfl = wifiLock ?: wm.createWifiLock(mode, "LocalPhpShell::WifiLock")
+            .apply { setReferenceCounted(false) }
+        wifiLock = wfl
+        runCatching {
+            if (!wfl.isHeld) wfl.acquire()
+        }
+    }
+
+    private fun releaseWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        }
+    }
+
     private fun releaseWakeLock() {
         runCatching {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()
             }
         }
-        runCatching {
-            if (wifiLock?.isHeld == true) {
-                wifiLock?.release()
-            }
-        }
+        releaseWifiLock()
     }
 
     private fun shutdownAndExit() {
@@ -487,12 +524,20 @@ class ShellService : Service() {
         stopSelf()
     }
 
-    private fun sendReady(port: Int, entry: String, title: String) {
+    private fun sendReady(
+        port: Int,
+        entry: String,
+        title: String,
+        fullscreen: Boolean,
+        allowExternalLinks: Boolean
+    ) {
         val intent = Intent(ACTION_SERVER_READY)
             .setPackage(packageName)
             .putExtra(EXTRA_PORT, port)
             .putExtra("entry", entry)
             .putExtra("title", title)
+            .putExtra(EXTRA_FULLSCREEN, fullscreen)
+            .putExtra(EXTRA_ALLOW_EXTERNAL_LINKS, allowExternalLinks)
         sendBroadcast(intent)
     }
 
@@ -634,6 +679,8 @@ class ShellService : Service() {
         const val EXTRA_PORT = "port"
         const val EXTRA_ERROR = "error"
         const val EXTRA_PICK_FOLDER = "pick_folder"
+        const val EXTRA_FULLSCREEN = "fullscreen"
+        const val EXTRA_ALLOW_EXTERNAL_LINKS = "allow_external_links"
 
         private const val PREFS_NAME = "shell_prefs"
         private const val KEY_ROOT_DIR = "root_dir"
