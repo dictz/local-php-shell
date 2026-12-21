@@ -603,13 +603,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         val seenComponents = mutableSetOf<String>()
+        val seenLabels = entries.map { it.label.lowercase(Locale.ROOT) }.toMutableSet()
         val resolvedApps = mutableListOf<ChooserEntry>()
         resolvedApps.addAll(queryResolvedEntries(contentIntent, seenComponents))
         resolvedApps.addAll(queryResolvedEntries(openDocumentIntent, seenComponents))
         for (app in resolvedApps) {
-            if (entries.none { it.label.equals(app.label, ignoreCase = true) }) {
-                entries.add(app)
-            } else {
+            val labelKey = app.label.lowercase(Locale.ROOT)
+            if (seenLabels.add(labelKey)) {
                 entries.add(app)
             }
         }
@@ -694,7 +694,7 @@ class MainActivity : AppCompatActivity() {
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
-            WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, true)
+            WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, false)
         }
 
         CookieManager.getInstance().apply {
