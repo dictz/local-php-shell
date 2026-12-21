@@ -88,6 +88,8 @@ class MainActivity : AppCompatActivity() {
     private var waitingForStoragePermission: Boolean = false
 
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingChooserCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingChooserParams: WebChromeClient.FileChooserParams? = null
     private var pendingPhotoFile: File? = null
     private var pendingPhotoUri: Uri? = null
     private var pendingVideoFile: File? = null
@@ -184,6 +186,18 @@ class MainActivity : AppCompatActivity() {
         }
 
         callback.onReceiveValue(if (collected.isEmpty()) null else collected.toTypedArray())
+    }
+
+    private val chooserCameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val callback = pendingChooserCallback
+        val params = pendingChooserParams
+        pendingChooserCallback = null
+        pendingChooserParams = null
+        if (callback != null) {
+            launchFileChooserWithCameraState(callback, params, includeCamera = granted)
+        }
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -420,6 +434,35 @@ class MainActivity : AppCompatActivity() {
         filePathCallback: ValueCallback<Array<Uri>>?,
         params: WebChromeClient.FileChooserParams?
     ): Boolean {
+        if (filePathCallback == null) return false
+
+        val normalizedTypes = normalizeAcceptTypes(params?.acceptTypes)
+        val allowAny = normalizedTypes.isEmpty() || normalizedTypes.contains("*/*")
+        val acceptsMedia = allowAny || normalizedTypes.any {
+            it.startsWith("image/") || it.startsWith("video/") ||
+                it == ".jpg" || it == ".jpeg" || it == ".png" || it == ".webp" ||
+                it == ".mp4" || it == ".webm" || it == ".mov" || it == ".3gp"
+        }
+
+        if (acceptsMedia &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingChooserCallback?.onReceiveValue(null)
+            pendingChooserCallback = filePathCallback
+            pendingChooserParams = params
+            chooserCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            return true
+        }
+
+        return launchFileChooserWithCameraState(filePathCallback, params, includeCamera = acceptsMedia)
+    }
+
+    private fun launchFileChooserWithCameraState(
+        filePathCallback: ValueCallback<Array<Uri>>,
+        params: WebChromeClient.FileChooserParams?,
+        includeCamera: Boolean
+    ): Boolean {
         fileChooserCallback?.onReceiveValue(null)
         runCatching { pendingPhotoFile?.delete() }
         runCatching { pendingVideoFile?.delete() }
@@ -429,7 +472,6 @@ class MainActivity : AppCompatActivity() {
         pendingVideoUri = null
 
         fileChooserCallback = filePathCallback
-        if (filePathCallback == null) return false
 
         val normalizedTypes = normalizeAcceptTypes(params?.acceptTypes)
         val allowAny = normalizedTypes.isEmpty() || normalizedTypes.contains("*/*")
@@ -444,9 +486,10 @@ class MainActivity : AppCompatActivity() {
 
         val captureDir = File(cacheDir, "camera_captures").apply { mkdirs() }
         val authority = "$packageName.fileprovider"
+        val extraIntents = mutableListOf<Intent>()
         val cameraIntents = mutableListOf<Intent>()
 
-        if (acceptsImage) {
+        if (includeCamera && acceptsImage) {
             val photoIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
             if (photoIntent.resolveActivity(packageManager) != null) {
                 val file = File(captureDir, "photo_${System.currentTimeMillis()}.jpg")
@@ -460,11 +503,12 @@ class MainActivity : AppCompatActivity() {
                         Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     )
                     cameraIntents.add(photoIntent)
+                    extraIntents.add(photoIntent)
                 }
             }
         }
 
-        if (acceptsVideo) {
+        if (includeCamera && acceptsVideo) {
             val videoIntent = Intent(MediaStore.ACTION_VIDEO_CAPTURE)
             if (videoIntent.resolveActivity(packageManager) != null) {
                 val file = File(captureDir, "video_${System.currentTimeMillis()}.mp4")
@@ -478,6 +522,7 @@ class MainActivity : AppCompatActivity() {
                         Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     )
                     cameraIntents.add(videoIntent)
+                    extraIntents.add(videoIntent)
                 }
             }
         }
@@ -493,9 +538,23 @@ class MainActivity : AppCompatActivity() {
         }
 
         val mimeTypes = normalizedTypes.filter { it.contains("/") && it != "*/*" }.distinct()
+        val resolvedType = if (mimeTypes.size == 1) mimeTypes.first() else "*/*"
+
+        val openDocumentIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = resolvedType
+            if (mimeTypes.size > 1) {
+                putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
+            }
+            if (allowMultiple) {
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+        }
+        extraIntents.add(openDocumentIntent)
+
         val contentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = if (mimeTypes.size == 1) mimeTypes.first() else "*/*"
+            type = resolvedType
             if (mimeTypes.size > 1) {
                 putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
             }
@@ -505,8 +564,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val chooser = Intent.createChooser(contentIntent, "Choose action").apply {
-            if (cameraIntents.isNotEmpty()) {
-                putExtra(Intent.EXTRA_INITIAL_INTENTS, cameraIntents.toTypedArray())
+            if (extraIntents.isNotEmpty()) {
+                putExtra(Intent.EXTRA_INITIAL_INTENTS, extraIntents.toTypedArray())
             }
         }
 
