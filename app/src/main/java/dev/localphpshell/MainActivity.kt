@@ -8,11 +8,15 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.print.PrintAttributes
+import android.print.PrintManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.Settings
@@ -41,6 +45,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -58,6 +65,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var activePort: Int = 0
+    private var activeTitle: String = "MyApp"
+    private var activeEntryPath: String = "app.php"
     private var pendingFolderPick: Boolean = false
     private var clearHistoryAfterLoad: Boolean = false
     private var allowExternalLinks: Boolean = true
@@ -78,7 +87,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         true
                     )
                     allowExternalLinks = allowExternal
+                    activeEntryPath = entry.substringBefore('?').substringBefore('#')
+                        .trimStart('/').ifEmpty { "app.php" }
                     if (!title.isNullOrBlank()) {
+                        activeTitle = title
                         setTitle(title)
                     }
                     if (port > 0) {
@@ -164,9 +176,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowCompat.getInsetsController(window, window.decorView)
-            .show(WindowInsetsCompat.Type.systemBars())
-
         tts = TextToSpeech(this, this)
 
         rootContainer = FrameLayout(this)
@@ -182,10 +191,24 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             settings.allowContentAccess = true
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
 
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, true)
+            }
+
             addJavascriptInterface(ShellJsBridge(), "AndroidShellBridge")
 
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(
+                        this,
+                        POLYFILL_JS,
+                        setOf("*")
+                    )
+                }
+            }
+
             setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
-                handleDownloadRequest(url, userAgent, contentDisposition, mimetype)
+                handleDownloadRequest(url, userAgent, contentDisposition, mimetype, null)
             }
 
             webViewClient = object : WebViewClient() {
@@ -253,6 +276,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         rootContainer.addView(webView)
         setContentView(rootContainer)
+        applySystemBarAppearance()
 
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
             val safeInsets = insets.getInsets(
@@ -304,6 +328,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         requestNotificationThenContinue()
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applySystemBarAppearance()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -323,6 +352,22 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         ioExecutor.shutdownNow()
         webView.destroy()
         super.onDestroy()
+    }
+
+    private fun applySystemBarAppearance() {
+        val nightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val isDark = (nightMode == Configuration.UI_MODE_NIGHT_YES)
+        val barBg = if (isDark) Color.parseColor("#121212") else Color.parseColor("#FFFFFF")
+        rootContainer.setBackgroundColor(barBg)
+        window.decorView.setBackgroundColor(barBg)
+        @Suppress("DEPRECATION")
+        window.statusBarColor = barBg
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = barBg
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.show(WindowInsetsCompat.Type.systemBars())
+        controller.isAppearanceLightStatusBars = !isDark
+        controller.isAppearanceLightNavigationBars = !isDark
     }
 
     override fun onInit(status: Int) {
@@ -423,13 +468,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         url: String,
         userAgent: String?,
         contentDisposition: String?,
-        mimetype: String?
+        mimetype: String?,
+        suggestedName: String?
     ) {
-        val guessedName = URLUtil.guessFileName(url, contentDisposition, mimetype)
-            .ifBlank { "download.bin" }
+        val fallbackName = suggestedName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: resolveSmartDownloadName(url, contentDisposition, mimetype)
         if (url.startsWith("blob:", ignoreCase = true)) {
             val safeUrl = JSONObject.quote(url)
-            val safeName = JSONObject.quote(guessedName)
+            val safeName = JSONObject.quote(fallbackName)
             webView.evaluateJavascript(
                 "window.__androidDownloadBlob && window.__androidDownloadBlob($safeUrl, $safeName);",
                 null
@@ -437,7 +483,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             return
         }
         if (url.startsWith("data:", ignoreCase = true)) {
-            ioExecutor.execute { saveDataUrlToDownloads(url, guessedName) }
+            ioExecutor.execute { saveDataUrlToDownloads(url, fallbackName) }
             return
         }
         val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return
@@ -463,19 +509,103 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val headerDisp = conn.getHeaderField("Content-Disposition") ?: contentDisposition
                 val headerMime = conn.contentType?.substringBefore(';')?.trim()
                     ?.takeIf { it.isNotBlank() } ?: mimetype ?: "application/octet-stream"
-                val finalName = sanitizeFileName(URLUtil.guessFileName(url, headerDisp, headerMime))
+                val chosenName = chooseFinalFileName(
+                    url = url,
+                    contentDisposition = headerDisp,
+                    attrDownload = suggestedName,
+                    mimeType = headerMime
+                )
                 conn.inputStream.use { input ->
-                    writeStreamToDownloads(finalName, headerMime) { out ->
+                    writeStreamToDownloads(chosenName, headerMime) { out ->
                         input.copyTo(out)
                     }
                 }
-                showToast("Saved to Downloads: $finalName")
+                showToast("Saved to Downloads: $chosenName")
             } catch (e: Exception) {
                 showToast("Download failed: ${e.message ?: "error"}")
             } finally {
                 conn?.disconnect()
             }
         }
+    }
+
+    private fun extractDispositionFilename(header: String?): String? {
+        if (header.isNullOrBlank()) return null
+        val utf8Match = Regex("""filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)""")
+            .find(header)?.groupValues?.getOrNull(1)?.trim()?.trim('"')
+        if (!utf8Match.isNullOrBlank()) {
+            return Uri.decode(utf8Match).substringAfterLast('/').substringAfterLast('\\')
+                .takeIf { it.isNotBlank() }
+        }
+        val plainMatch = Regex("""filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)""", RegexOption.IGNORE_CASE)
+            .find(header)
+        val raw = plainMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+            ?: plainMatch?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
+        return raw?.trim('"')?.substringAfterLast('/')?.substringAfterLast('\\')
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private fun extractQueryFilename(uri: Uri): String? {
+        val candidateKeys = listOf("file", "filename", "name", "download", "path")
+        for (key in candidateKeys) {
+            val value = uri.getQueryParameter(key)?.trim()
+            if (!value.isNullOrBlank()) {
+                val leaf = value.substringAfterLast('/').substringAfterLast('\\').trim()
+                if (leaf.isNotBlank() && leaf != "." && leaf != "..") {
+                    return leaf
+                }
+            }
+        }
+        return null
+    }
+
+    private fun resolveSmartDownloadName(
+        url: String,
+        contentDisposition: String?,
+        mimeType: String?
+    ): String {
+        return chooseFinalFileName(url, contentDisposition, null, mimeType ?: "application/octet-stream")
+    }
+
+    private fun chooseFinalFileName(
+        url: String,
+        contentDisposition: String?,
+        attrDownload: String?,
+        mimeType: String
+    ): String {
+        val fromHeader = extractDispositionFilename(contentDisposition)
+        if (!fromHeader.isNullOrBlank()) {
+            return sanitizeFileName(fromHeader)
+        }
+        val fromAttr = attrDownload?.trim()?.substringAfterLast('/')?.substringAfterLast('\\')
+            ?.takeIf { it.isNotBlank() }
+        if (!fromAttr.isNullOrBlank()) {
+            return ensureExtension(sanitizeFileName(fromAttr), mimeType)
+        }
+        val uri = runCatching { Uri.parse(url) }.getOrNull()
+        val entryLeaf = activeEntryPath.substringAfterLast('/')
+        val pathLeaf = uri?.lastPathSegment?.trim().orEmpty()
+        if (uri != null) {
+            val fromQuery = extractQueryFilename(uri)
+            if (!fromQuery.isNullOrBlank() &&
+                (pathLeaf.isEmpty() || pathLeaf.equals(entryLeaf, ignoreCase = true) ||
+                    pathLeaf.endsWith(".php", ignoreCase = true))
+            ) {
+                return ensureExtension(sanitizeFileName(fromQuery), mimeType)
+            }
+        }
+        if (pathLeaf.isNotBlank() &&
+            !pathLeaf.equals(entryLeaf, ignoreCase = true) &&
+            !pathLeaf.endsWith(".php", ignoreCase = true)
+        ) {
+            return ensureExtension(sanitizeFileName(pathLeaf), mimeType)
+        }
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
+        if (!ext.isNullOrBlank() && !ext.equals("php", ignoreCase = true)) {
+            return sanitizeFileName("download.$ext")
+        }
+        val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
+        return sanitizeFileName(guessed.ifBlank { "download.bin" })
     }
 
     private fun saveDataUrlToDownloads(dataUrl: String, requestedName: String) {
@@ -592,8 +722,26 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         @JavascriptInterface
+        fun downloadInternalUrl(url: String, suggestedName: String) {
+            runOnUiThread {
+                handleDownloadRequest(url, webView.settings.userAgentString, null, null, suggestedName)
+            }
+        }
+
+        @JavascriptInterface
         fun notifyBlobError(message: String) {
             showToast("Download failed: $message")
+        }
+
+        @JavascriptInterface
+        fun printPage() {
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val printManager = getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return@runOnUiThread
+                val jobName = sanitizeFileName(webView.title?.takeIf { it.isNotBlank() } ?: activeTitle)
+                val adapter = webView.createPrintDocumentAdapter(jobName)
+                printManager.print(jobName, adapter, PrintAttributes.Builder().build())
+            }
         }
 
         @JavascriptInterface
@@ -783,8 +931,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             (function() {
               if (!window.AndroidShellBridge) return;
 
-              if (!window.__androidBlobPolyfillInstalled) {
-                window.__androidBlobPolyfillInstalled = true;
+              if (!window.__androidDownloadPolyfillInstalled) {
+                window.__androidDownloadPolyfillInstalled = true;
 
                 window.__androidDownloadBlob = function(url, suggestedName) {
                   if (!url || !window.AndroidShellBridge) return;
@@ -806,30 +954,65 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                   });
                 };
 
+                function isLocalHttpUrl(rawUrl) {
+                  try {
+                    var u = new URL(rawUrl, location.href);
+                    return (u.protocol === 'http:' || u.protocol === 'https:') &&
+                      (u.hostname === '127.0.0.1' || u.hostname === 'localhost');
+                  } catch (e) {
+                    return false;
+                  }
+                }
+
                 document.addEventListener('click', function(ev) {
                   var el = ev.target;
                   while (el && el.tagName !== 'A') {
                     el = el.parentElement;
                   }
                   if (!el) return;
-                  var href = el.getAttribute('href') || el.href || '';
-                  if (typeof href === 'string' && href.indexOf('blob:') === 0) {
+                  var rawHref = el.getAttribute('href') || '';
+                  var resolvedHref = el.href || rawHref;
+                  if (typeof resolvedHref === 'string' && resolvedHref.indexOf('blob:') === 0) {
                     ev.preventDefault();
                     ev.stopPropagation();
                     var dlName = el.getAttribute('download') || 'download.bin';
-                    window.__androidDownloadBlob(href, dlName);
+                    window.__androidDownloadBlob(resolvedHref, dlName);
+                    return;
+                  }
+                  if (el.hasAttribute('download') && isLocalHttpUrl(resolvedHref)) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    window.AndroidShellBridge.downloadInternalUrl(
+                      resolvedHref,
+                      el.getAttribute('download') || ''
+                    );
                   }
                 }, true);
 
                 var origAnchorClick = HTMLAnchorElement.prototype.click;
                 HTMLAnchorElement.prototype.click = function() {
-                  var href = this.getAttribute('href') || this.href || '';
-                  if (typeof href === 'string' && href.indexOf('blob:') === 0) {
+                  var rawHref = this.getAttribute('href') || '';
+                  var resolvedHref = this.href || rawHref;
+                  if (typeof resolvedHref === 'string' && resolvedHref.indexOf('blob:') === 0) {
                     var dlName = this.getAttribute('download') || 'download.bin';
-                    window.__androidDownloadBlob(href, dlName);
+                    window.__androidDownloadBlob(resolvedHref, dlName);
+                    return;
+                  }
+                  if (this.hasAttribute('download') && isLocalHttpUrl(resolvedHref)) {
+                    window.AndroidShellBridge.downloadInternalUrl(
+                      resolvedHref,
+                      this.getAttribute('download') || ''
+                    );
                     return;
                   }
                   return origAnchorClick.apply(this, arguments);
+                };
+              }
+
+              if (!window.__androidPrintPolyfillInstalled) {
+                window.__androidPrintPolyfillInstalled = true;
+                window.print = function() {
+                  window.AndroidShellBridge.printPage();
                 };
               }
 
