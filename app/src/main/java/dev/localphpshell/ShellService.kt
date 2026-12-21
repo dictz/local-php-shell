@@ -33,7 +33,6 @@ data class AppConfig(
     val lan: Boolean = false,
     val port: Int = 8080,
     val title: String = "MyApp",
-    val fullscreen: Boolean = false,
     val allowExternalLinks: Boolean = true
 )
 
@@ -55,9 +54,6 @@ class ShellService : Service() {
 
     @Volatile
     private var currentTitle: String = "MyApp"
-
-    @Volatile
-    private var currentFullscreen: Boolean = false
 
     @Volatile
     private var currentAllowExternalLinks: Boolean = true
@@ -129,7 +125,6 @@ class ShellService : Service() {
                         currentPort,
                         currentEntry,
                         currentTitle,
-                        currentFullscreen,
                         currentAllowExternalLinks
                     )
                     return START_STICKY
@@ -164,7 +159,6 @@ class ShellService : Service() {
 
         val config = parseAppIni(appIni)
         currentTitle = config.title
-        currentFullscreen = config.fullscreen
         currentAllowExternalLinks = config.allowExternalLinks
         currentLanEnabled = config.lan
         if (isWakeLockHeld()) {
@@ -270,7 +264,7 @@ class ShellService : Service() {
             runCatching { File(rootDir, "last_error.txt").delete() }
             writeIpInfoFile(rootDir, port, cleanEntry, config.lan)
             updateNotification(currentTitle)
-            sendReady(port, cleanEntry, currentTitle, config.fullscreen, config.allowExternalLinks)
+            sendReady(port, cleanEntry, currentTitle, config.allowExternalLinks)
         } catch (e: Exception) {
             sendError(rootDir, "Failed to start PHP: ${e.message ?: e.javaClass.simpleName}")
         }
@@ -317,7 +311,6 @@ class ShellService : Service() {
         lan = false
         port = 8080
         title = MyApp
-        fullscreen = false
         allow_external_links = true
     """.trimIndent() + "\n"
 
@@ -377,7 +370,6 @@ class ShellService : Service() {
             lan = isLan,
             port = portVal,
             title = titleVal,
-            fullscreen = map["fullscreen"]?.lowercase() in setOf("true", "1", "yes"),
             allowExternalLinks = allowExternal
         )
     }
@@ -528,7 +520,6 @@ class ShellService : Service() {
         port: Int,
         entry: String,
         title: String,
-        fullscreen: Boolean,
         allowExternalLinks: Boolean
     ) {
         val intent = Intent(ACTION_SERVER_READY)
@@ -536,7 +527,6 @@ class ShellService : Service() {
             .putExtra(EXTRA_PORT, port)
             .putExtra("entry", entry)
             .putExtra("title", title)
-            .putExtra(EXTRA_FULLSCREEN, fullscreen)
             .putExtra(EXTRA_ALLOW_EXTERNAL_LINKS, allowExternalLinks)
         sendBroadcast(intent)
     }
@@ -679,7 +669,6 @@ class ShellService : Service() {
         const val EXTRA_PORT = "port"
         const val EXTRA_ERROR = "error"
         const val EXTRA_PICK_FOLDER = "pick_folder"
-        const val EXTRA_FULLSCREEN = "fullscreen"
         const val EXTRA_ALLOW_EXTERNAL_LINKS = "allow_external_links"
 
         private const val PREFS_NAME = "shell_prefs"
