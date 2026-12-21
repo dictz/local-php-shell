@@ -109,6 +109,11 @@ class MainActivity : AppCompatActivity() {
         val legacyFile: File?
     )
 
+    private data class ChooserEntry(
+        val label: String,
+        val intent: Intent
+    )
+
     private val chunkedTransfers = ConcurrentHashMap<String, ChunkedTransfer>()
 
     private val folderPickerLauncher = registerForActivityResult(
@@ -458,27 +463,45 @@ class MainActivity : AppCompatActivity() {
         return launchFileChooserWithCameraState(filePathCallback, params, includeCamera = acceptsMedia)
     }
 
-    private fun queryResolvedFileIntents(template: Intent, seenComponents: MutableSet<String>): List<Intent> {
+    private fun queryResolvedEntries(
+        template: Intent,
+        seenComponents: MutableSet<String>
+    ): List<ChooserEntry> {
         val matches = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             packageManager.queryIntentActivities(
                 template,
-                PackageManager.ResolveInfoFlags.of(0L)
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong())
             )
         } else {
             @Suppress("DEPRECATION")
-            packageManager.queryIntentActivities(template, 0)
+            packageManager.queryIntentActivities(template, PackageManager.MATCH_ALL)
         }
-        val collected = mutableListOf<Intent>()
+        val collected = mutableListOf<ChooserEntry>()
         for (ri in matches) {
             val ai = ri.activityInfo ?: continue
             val pkg = ai.packageName ?: continue
             val cls = ai.name ?: continue
-            if (pkg == packageName) continue
+            if (pkg == packageName || pkg == "android") continue
             val key = "$pkg/$cls"
             if (!seenComponents.add(key)) continue
-            collected.add(Intent(template).apply { setClassName(pkg, cls) })
+            val appLabel = runCatching { ri.loadLabel(packageManager)?.toString() }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: pkg
+            val explicit = Intent(template).apply { setClassName(pkg, cls) }
+            collected.add(ChooserEntry(appLabel, explicit))
         }
         return collected
+    }
+
+    private fun cancelPendingFileChooser() {
+        val cb = fileChooserCallback
+        fileChooserCallback = null
+        runCatching { pendingPhotoFile?.delete() }
+        runCatching { pendingVideoFile?.delete() }
+        pendingPhotoFile = null
+        pendingPhotoUri = null
+        pendingVideoFile = null
+        pendingVideoUri = null
+        cb?.onReceiveValue(null)
     }
 
     private fun launchFileChooserWithCameraState(
@@ -486,14 +509,7 @@ class MainActivity : AppCompatActivity() {
         params: WebChromeClient.FileChooserParams?,
         includeCamera: Boolean
     ): Boolean {
-        fileChooserCallback?.onReceiveValue(null)
-        runCatching { pendingPhotoFile?.delete() }
-        runCatching { pendingVideoFile?.delete() }
-        pendingPhotoFile = null
-        pendingPhotoUri = null
-        pendingVideoFile = null
-        pendingVideoUri = null
-
+        cancelPendingFileChooser()
         fileChooserCallback = filePathCallback
 
         val normalizedTypes = normalizeAcceptTypes(params?.acceptTypes)
@@ -509,7 +525,7 @@ class MainActivity : AppCompatActivity() {
 
         val captureDir = File(cacheDir, "camera_captures").apply { mkdirs() }
         val authority = "$packageName.fileprovider"
-        val extraIntents = mutableListOf<Intent>()
+        val entries = mutableListOf<ChooserEntry>()
         val cameraIntents = mutableListOf<Intent>()
 
         if (includeCamera && acceptsImage) {
@@ -526,7 +542,7 @@ class MainActivity : AppCompatActivity() {
                         Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     )
                     cameraIntents.add(photoIntent)
-                    extraIntents.add(photoIntent)
+                    entries.add(ChooserEntry("Camera (Photo)", photoIntent))
                 }
             }
         }
@@ -545,7 +561,7 @@ class MainActivity : AppCompatActivity() {
                         Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     )
                     cameraIntents.add(videoIntent)
-                    extraIntents.add(videoIntent)
+                    entries.add(ChooserEntry("Camera (Video)", videoIntent))
                 }
             }
         }
@@ -555,13 +571,25 @@ class MainActivity : AppCompatActivity() {
                 fileChooserLauncher.launch(cameraIntents.first())
                 true
             } catch (_: ActivityNotFoundException) {
-                fileChooserCallback = null
+                cancelPendingFileChooser()
                 false
             }
         }
 
         val mimeTypes = normalizedTypes.filter { it.contains("/") && it != "*/*" }.distinct()
         val resolvedType = if (mimeTypes.size == 1) mimeTypes.first() else "*/*"
+
+        val openDocumentIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = resolvedType
+            if (mimeTypes.size > 1) {
+                putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
+            }
+            if (allowMultiple) {
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+        }
+        entries.add(ChooserEntry("Files", openDocumentIntent))
 
         val contentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -574,34 +602,52 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val openDocumentIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = resolvedType
-            if (mimeTypes.size > 1) {
-                putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
-            }
-            if (allowMultiple) {
-                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-            }
-        }
-
         val seenComponents = mutableSetOf<String>()
-        extraIntents.addAll(queryResolvedFileIntents(contentIntent, seenComponents))
-        extraIntents.addAll(queryResolvedFileIntents(openDocumentIntent, seenComponents))
-
-        val chooser = Intent.createChooser(contentIntent, "Choose action").apply {
-            if (extraIntents.isNotEmpty()) {
-                putExtra(Intent.EXTRA_INITIAL_INTENTS, extraIntents.toTypedArray())
+        val resolvedApps = mutableListOf<ChooserEntry>()
+        resolvedApps.addAll(queryResolvedEntries(contentIntent, seenComponents))
+        resolvedApps.addAll(queryResolvedEntries(openDocumentIntent, seenComponents))
+        for (app in resolvedApps) {
+            if (entries.none { it.label.equals(app.label, ignoreCase = true) }) {
+                entries.add(app)
+            } else {
+                entries.add(app)
             }
         }
 
-        return try {
-            fileChooserLauncher.launch(chooser)
-            true
-        } catch (_: ActivityNotFoundException) {
-            fileChooserCallback = null
-            false
+        if (entries.isEmpty() || isFinishing || isDestroyed) {
+            return try {
+                fileChooserLauncher.launch(contentIntent)
+                true
+            } catch (_: ActivityNotFoundException) {
+                cancelPendingFileChooser()
+                false
+            }
         }
+
+        val labels = entries.map { it.label }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Choose action")
+            .setItems(labels) { _, which ->
+                val chosen = entries[which].intent
+                try {
+                    fileChooserLauncher.launch(chosen)
+                } catch (_: ActivityNotFoundException) {
+                    try {
+                        fileChooserLauncher.launch(contentIntent)
+                    } catch (_: ActivityNotFoundException) {
+                        cancelPendingFileChooser()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                cancelPendingFileChooser()
+            }
+            .setOnCancelListener {
+                cancelPendingFileChooser()
+            }
+            .show()
+
+        return true
     }
 
     private fun normalizeAcceptTypes(rawTypes: Array<String>?): List<String> {
