@@ -219,11 +219,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     val uri = request?.url ?: return false
                     val scheme = uri.scheme?.lowercase() ?: ""
                     if (scheme == "blob") {
-                        val safeUrl = JSONObject.quote(uri.toString())
-                        view?.evaluateJavascript(
-                            "window.__androidDownloadBlob && window.__androidDownloadBlob($safeUrl, '');",
-                            null
-                        )
+                        confirmDownload("download.bin") {
+                            val safeUrl = JSONObject.quote(uri.toString())
+                            view?.evaluateJavascript(
+                                "window.__androidDownloadBlob && window.__androidDownloadBlob($safeUrl, '');",
+                                null
+                            )
+                        }
                         return true
                     }
                     val host = uri.host?.lowercase() ?: ""
@@ -382,6 +384,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     notifyTtsEvent(utteranceId, "end", null)
                 }
 
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    if (interrupted) {
+                        notifyTtsEvent(utteranceId, "error", "interrupted")
+                    } else {
+                        notifyTtsEvent(utteranceId, "end", null)
+                    }
+                }
+
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
                     notifyTtsEvent(utteranceId, "error", "synthesis-failed")
@@ -414,6 +424,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     null
                 )
             }
+        }
+    }
+
+    private fun confirmDownload(displayFileName: String, onConfirmed: () -> Unit) {
+        val cleanLabel = sanitizeFileName(displayFileName)
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            AlertDialog.Builder(this)
+                .setTitle("Download File")
+                .setMessage("Save this file to Downloads?\n\n$cleanLabel")
+                .setPositiveButton("Download") { _, _ ->
+                    onConfirmed()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
     }
 
@@ -471,19 +496,27 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         mimetype: String?,
         suggestedName: String?
     ) {
-        val fallbackName = suggestedName?.trim()?.takeIf { it.isNotEmpty() }
-            ?: resolveSmartDownloadName(url, contentDisposition, mimetype)
+        val previewName = chooseFinalFileName(
+            url = url,
+            contentDisposition = contentDisposition,
+            attrDownload = suggestedName,
+            mimeType = mimetype ?: "application/octet-stream"
+        )
         if (url.startsWith("blob:", ignoreCase = true)) {
-            val safeUrl = JSONObject.quote(url)
-            val safeName = JSONObject.quote(fallbackName)
-            webView.evaluateJavascript(
-                "window.__androidDownloadBlob && window.__androidDownloadBlob($safeUrl, $safeName);",
-                null
-            )
+            confirmDownload(previewName) {
+                val safeUrl = JSONObject.quote(url)
+                val safeName = JSONObject.quote(previewName)
+                webView.evaluateJavascript(
+                    "window.__androidDownloadBlob && window.__androidDownloadBlob($safeUrl, $safeName);",
+                    null
+                )
+            }
             return
         }
         if (url.startsWith("data:", ignoreCase = true)) {
-            ioExecutor.execute { saveDataUrlToDownloads(url, fallbackName) }
+            confirmDownload(previewName) {
+                ioExecutor.execute { saveDataUrlToDownloads(url, previewName) }
+            }
             return
         }
         val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return
@@ -494,37 +527,39 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
             return
         }
-        val cookie = CookieManager.getInstance().getCookie(url)
-        ioExecutor.execute {
-            var conn: HttpURLConnection? = null
-            try {
-                conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10000
-                    readTimeout = 30000
-                    instanceFollowRedirects = true
-                    if (!userAgent.isNullOrBlank()) setRequestProperty("User-Agent", userAgent)
-                    if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
-                }
-                conn.connect()
-                val headerDisp = conn.getHeaderField("Content-Disposition") ?: contentDisposition
-                val headerMime = conn.contentType?.substringBefore(';')?.trim()
-                    ?.takeIf { it.isNotBlank() } ?: mimetype ?: "application/octet-stream"
-                val chosenName = chooseFinalFileName(
-                    url = url,
-                    contentDisposition = headerDisp,
-                    attrDownload = suggestedName,
-                    mimeType = headerMime
-                )
-                conn.inputStream.use { input ->
-                    writeStreamToDownloads(chosenName, headerMime) { out ->
-                        input.copyTo(out)
+        confirmDownload(previewName) {
+            val cookie = CookieManager.getInstance().getCookie(url)
+            ioExecutor.execute {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 10000
+                        readTimeout = 30000
+                        instanceFollowRedirects = true
+                        if (!userAgent.isNullOrBlank()) setRequestProperty("User-Agent", userAgent)
+                        if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
                     }
+                    conn.connect()
+                    val headerDisp = conn.getHeaderField("Content-Disposition") ?: contentDisposition
+                    val headerMime = conn.contentType?.substringBefore(';')?.trim()
+                        ?.takeIf { it.isNotBlank() } ?: mimetype ?: "application/octet-stream"
+                    val chosenName = chooseFinalFileName(
+                        url = url,
+                        contentDisposition = headerDisp,
+                        attrDownload = suggestedName,
+                        mimeType = headerMime
+                    )
+                    conn.inputStream.use { input ->
+                        writeStreamToDownloads(chosenName, headerMime) { out ->
+                            input.copyTo(out)
+                        }
+                    }
+                    showToast("Saved to Downloads: $chosenName")
+                } catch (e: Exception) {
+                    showToast("Download failed: ${e.message ?: "error"}")
+                } finally {
+                    conn?.disconnect()
                 }
-                showToast("Saved to Downloads: $chosenName")
-            } catch (e: Exception) {
-                showToast("Download failed: ${e.message ?: "error"}")
-            } finally {
-                conn?.disconnect()
             }
         }
     }
@@ -557,14 +592,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
         }
         return null
-    }
-
-    private fun resolveSmartDownloadName(
-        url: String,
-        contentDisposition: String?,
-        mimeType: String?
-    ): String {
-        return chooseFinalFileName(url, contentDisposition, null, mimeType ?: "application/octet-stream")
     }
 
     private fun chooseFinalFileName(
@@ -704,6 +731,19 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private inner class ShellJsBridge {
+        @JavascriptInterface
+        fun requestBlobDownload(blobUrl: String, suggestedName: String) {
+            val preview = sanitizeFileName(suggestedName.ifBlank { "download.bin" })
+            confirmDownload(preview) {
+                val safeUrl = JSONObject.quote(blobUrl)
+                val safeName = JSONObject.quote(preview)
+                webView.evaluateJavascript(
+                    "window.__androidDownloadBlob && window.__androidDownloadBlob($safeUrl, $safeName);",
+                    null
+                )
+            }
+        }
+
         @JavascriptInterface
         fun saveBase64File(fileName: String, mimeType: String, base64Data: String) {
             ioExecutor.execute {
@@ -976,7 +1016,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     ev.preventDefault();
                     ev.stopPropagation();
                     var dlName = el.getAttribute('download') || 'download.bin';
-                    window.__androidDownloadBlob(resolvedHref, dlName);
+                    window.AndroidShellBridge.requestBlobDownload(resolvedHref, dlName);
                     return;
                   }
                   if (el.hasAttribute('download') && isLocalHttpUrl(resolvedHref)) {
@@ -995,7 +1035,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                   var resolvedHref = this.href || rawHref;
                   if (typeof resolvedHref === 'string' && resolvedHref.indexOf('blob:') === 0) {
                     var dlName = this.getAttribute('download') || 'download.bin';
-                    window.__androidDownloadBlob(resolvedHref, dlName);
+                    window.AndroidShellBridge.requestBlobDownload(resolvedHref, dlName);
                     return;
                   }
                   if (this.hasAttribute('download') && isLocalHttpUrl(resolvedHref)) {
@@ -1019,9 +1059,34 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
               if (!window.__androidTtsPolyfillInstalled) {
                 window.__androidTtsPolyfillInstalled = true;
 
-                var utterances = {};
+                var entries = {};
                 var listeners = { voiceschanged: [] };
                 var nextId = 1;
+
+                function createSpeechEvent(type, u, elapsedSec, errCode) {
+                  var ev = {
+                    type: type,
+                    utterance: u,
+                    target: u,
+                    currentTarget: u,
+                    srcElement: u,
+                    charIndex: 0,
+                    charLength: (u && u.text) ? String(u.text).length : 0,
+                    elapsedTime: elapsedSec,
+                    name: '',
+                    bubbles: false,
+                    cancelable: false,
+                    defaultPrevented: false,
+                    timeStamp: (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now(),
+                    preventDefault: function() {},
+                    stopPropagation: function() {},
+                    stopImmediatePropagation: function() {}
+                  };
+                  if (type === 'error') {
+                    ev.error = errCode || 'synthesis-failed';
+                  }
+                  return ev;
+                }
 
                 function Utterance(text) {
                   this.text = text == null ? '' : String(text);
@@ -1037,40 +1102,73 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                   this.onresume = null;
                   this.onmark = null;
                   this.onboundary = null;
+                  this._listeners = {};
                 }
 
-                window.__androidTtsEvent = function(id, type, errCode) {
-                  var u = utterances[id];
-                  if (!u) return;
-                  var ev = { type: type, utterance: u, error: errCode || undefined };
-                  if (type === 'start' && typeof u.onstart === 'function') {
-                    u.onstart(ev);
-                  } else if (type === 'end') {
-                    delete utterances[id];
-                    if (typeof u.onend === 'function') u.onend(ev);
-                  } else if (type === 'error') {
-                    delete utterances[id];
-                    if (typeof u.onerror === 'function') u.onerror(ev);
+                Utterance.prototype.addEventListener = function(type, cb) {
+                  if (!type || typeof cb !== 'function') return;
+                  if (!this._listeners[type]) this._listeners[type] = [];
+                  if (this._listeners[type].indexOf(cb) === -1) {
+                    this._listeners[type].push(cb);
                   }
                 };
 
-                window.__androidTtsVoicesChanged = function() {
-                  var ev = { type: 'voiceschanged' };
-                  if (typeof synth.onvoiceschanged === 'function') {
-                    synth.onvoiceschanged(ev);
+                Utterance.prototype.removeEventListener = function(type, cb) {
+                  if (!type || !this._listeners[type]) return;
+                  this._listeners[type] = this._listeners[type].filter(function(fn) {
+                    return fn !== cb;
+                  });
+                };
+
+                Utterance.prototype.dispatchEvent = function(ev) {
+                  if (!ev || !ev.type) return true;
+                  var prop = this['on' + ev.type];
+                  if (typeof prop === 'function') {
+                    try { prop.call(this, ev); } catch (e) {}
                   }
-                  for (var i = 0; i < listeners.voiceschanged.length; i++) {
-                    try { listeners.voiceschanged[i](ev); } catch (e) {}
+                  var list = this._listeners[ev.type];
+                  if (list && list.length) {
+                    var copy = list.slice();
+                    for (var i = 0; i < copy.length; i++) {
+                      try { copy[i].call(this, ev); } catch (e) {}
+                    }
+                  }
+                  return !ev.defaultPrevented;
+                };
+
+                window.__androidTtsEvent = function(id, type, errCode) {
+                  var rec = entries[id];
+                  if (!rec) return;
+                  var now = Date.now();
+                  if (type === 'start') {
+                    rec.startedAt = now;
+                  }
+                  var elapsedSec = rec.startedAt ? Math.max(0, (now - rec.startedAt) / 1000) : 0;
+                  var ev = createSpeechEvent(type, rec.utterance, elapsedSec, errCode);
+                  if (type === 'end' || type === 'error') {
+                    delete entries[id];
+                  }
+                  rec.utterance.dispatchEvent(ev);
+                };
+
+                window.__androidTtsVoicesChanged = function() {
+                  var ev = { type: 'voiceschanged', target: synth, currentTarget: synth };
+                  if (typeof synth.onvoiceschanged === 'function') {
+                    try { synth.onvoiceschanged.call(synth, ev); } catch (e) {}
+                  }
+                  var copy = listeners.voiceschanged.slice();
+                  for (var i = 0; i < copy.length; i++) {
+                    try { copy[i].call(synth, ev); } catch (e) {}
                   }
                 };
 
                 var synth = {
                   onvoiceschanged: null,
                   get speaking() {
-                    return Object.keys(utterances).length > 0;
+                    return Object.keys(entries).length > 0;
                   },
                   get pending() {
-                    return Object.keys(utterances).length > 1;
+                    return Object.keys(entries).length > 1;
                   },
                   paused: false,
                   getVoices: function() {
@@ -1083,18 +1181,29 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                   speak: function(u) {
                     if (!u) return;
                     var id = 'utt_' + (nextId++);
-                    utterances[id] = u;
+                    var text = u.text == null ? '' : String(u.text);
+                    entries[id] = { utterance: u, startedAt: 0 };
+                    if (text.length === 0) {
+                      setTimeout(function() {
+                        window.__androidTtsEvent(id, 'start', null);
+                        window.__androidTtsEvent(id, 'end', null);
+                      }, 0);
+                      return;
+                    }
                     var voiceName = (u.voice && (u.voice.name || u.voice.voiceURI)) ? String(u.voice.name || u.voice.voiceURI) : '';
                     var lang = u.lang ? String(u.lang) : ((u.voice && u.voice.lang) ? String(u.voice.lang) : '');
                     var rate = typeof u.rate === 'number' ? u.rate : 1;
                     var pitch = typeof u.pitch === 'number' ? u.pitch : 1;
                     var volume = typeof u.volume === 'number' ? u.volume : 1;
-                    window.AndroidShellBridge.ttsSpeak(id, String(u.text || ''), lang, voiceName, rate, pitch, volume);
+                    window.AndroidShellBridge.ttsSpeak(id, text, lang, voiceName, rate, pitch, volume);
                   },
                   cancel: function() {
-                    utterances = {};
                     synth.paused = false;
+                    var pendingIds = Object.keys(entries);
                     window.AndroidShellBridge.ttsCancel();
+                    for (var i = 0; i < pendingIds.length; i++) {
+                      window.__androidTtsEvent(pendingIds[i], 'error', 'canceled');
+                    }
                   },
                   pause: function() {
                     synth.paused = true;
@@ -1104,7 +1213,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                   },
                   addEventListener: function(type, cb) {
                     if (type === 'voiceschanged' && typeof cb === 'function') {
-                      listeners.voiceschanged.push(cb);
+                      if (listeners.voiceschanged.indexOf(cb) === -1) {
+                        listeners.voiceschanged.push(cb);
+                      }
                     }
                   },
                   removeEventListener: function(type, cb) {
