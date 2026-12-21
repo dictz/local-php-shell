@@ -20,6 +20,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.text.TextUtils
 import android.util.Base64
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
@@ -30,6 +31,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,7 +41,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -52,6 +53,7 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
+    private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
@@ -59,7 +61,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var pendingFolderPick: Boolean = false
     private var clearHistoryAfterLoad: Boolean = false
     private var allowExternalLinks: Boolean = true
-    private var isFullscreen: Boolean = false
 
     private var tts: TextToSpeech? = null
     @Volatile
@@ -72,13 +73,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     val port = intent.getIntExtra(ShellService.EXTRA_PORT, 0)
                     val entry = intent.getStringExtra("entry") ?: "app.php"
                     val title = intent.getStringExtra("title")
-                    val fullscreen = intent.getBooleanExtra(ShellService.EXTRA_FULLSCREEN, false)
                     val allowExternal = intent.getBooleanExtra(
                         ShellService.EXTRA_ALLOW_EXTERNAL_LINKS,
                         true
                     )
                     allowExternalLinks = allowExternal
-                    applyFullscreenMode(fullscreen)
                     if (!title.isNullOrBlank()) {
                         setTitle(title)
                     }
@@ -164,9 +163,18 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             WebView.setWebContentsDebuggingEnabled(true)
         }
 
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowCompat.getInsetsController(window, window.decorView)
+            .show(WindowInsetsCompat.Type.systemBars())
+
         tts = TextToSpeech(this, this)
 
+        rootContainer = FrameLayout(this)
         webView = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
@@ -243,18 +251,24 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
             }
         }
-        setContentView(webView)
+        rootContainer.addView(webView)
+        setContentView(rootContainer)
 
-        ViewCompat.setOnApplyWindowInsetsListener(webView) { view, insets ->
-            if (isFullscreen) {
-                view.setPadding(0, 0, 0, 0)
-            } else {
-                val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            }
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
+            val safeInsets = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(
+                safeInsets.left,
+                safeInsets.top,
+                safeInsets.right,
+                safeInsets.bottom
+            )
             insets
         }
-        applyFullscreenMode(false)
+        ViewCompat.requestApplyInsets(rootContainer)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -288,13 +302,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         pendingFolderPick = intent?.getBooleanExtra(ShellService.EXTRA_PICK_FOLDER, false) == true
         requestNotificationThenContinue()
-    }
-
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && isFullscreen) {
-            applyFullscreenMode(true)
-        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -340,10 +347,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
             })
             runOnUiThread {
-                webView.evaluateJavascript(
-                    "window.__androidTtsVoicesChanged && window.__androidTtsVoicesChanged();",
-                    null
-                )
+                if (!isFinishing && !isDestroyed) {
+                    injectPolyfills(webView)
+                    webView.evaluateJavascript(
+                        "window.__androidTtsVoicesChanged && window.__androidTtsVoicesChanged();",
+                        null
+                    )
+                }
             }
         }
     }
@@ -360,20 +370,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 )
             }
         }
-    }
-
-    private fun applyFullscreenMode(fullscreen: Boolean) {
-        isFullscreen = fullscreen
-        WindowCompat.setDecorFitsSystemWindows(window, !fullscreen)
-        val controller = WindowCompat.getInsetsController(window, window.decorView)
-        if (fullscreen) {
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
-        } else {
-            controller.show(WindowInsetsCompat.Type.systemBars())
-        }
-        ViewCompat.requestApplyInsets(webView)
     }
 
     private fun confirmAndOpenExternalUrl(uri: Uri) {
@@ -785,65 +781,61 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     companion object {
         private val POLYFILL_JS = """
             (function() {
-              if (window.__androidShellPolyfillsInstalled) return;
-              window.__androidShellPolyfillsInstalled = true;
+              if (!window.AndroidShellBridge) return;
 
-              window.__androidDownloadBlob = function(url, suggestedName) {
-                if (!url || !window.AndroidShellBridge) return;
-                fetch(url).then(function(res) {
-                  return res.blob();
-                }).then(function(blob) {
-                  var reader = new FileReader();
-                  reader.onloadend = function() {
-                    var result = String(reader.result || '');
-                    var idx = result.indexOf(',');
-                    var b64 = idx >= 0 ? result.slice(idx + 1) : '';
-                    var mime = blob.type || 'application/octet-stream';
-                    var name = (suggestedName && suggestedName.trim()) ? suggestedName.trim() : 'download.bin';
-                    window.AndroidShellBridge.saveBase64File(name, mime, b64);
-                  };
-                  reader.readAsDataURL(blob);
-                }).catch(function(err) {
-                  window.AndroidShellBridge.notifyBlobError(String(err || 'blob error'));
-                });
-              };
+              if (!window.__androidBlobPolyfillInstalled) {
+                window.__androidBlobPolyfillInstalled = true;
 
-              document.addEventListener('click', function(ev) {
-                var el = ev.target;
-                while (el && el.tagName !== 'A') {
-                  el = el.parentElement;
-                }
-                if (!el) return;
-                var href = el.getAttribute('href') || el.href || '';
-                if (typeof href === 'string' && href.indexOf('blob:') === 0) {
-                  ev.preventDefault();
-                  ev.stopPropagation();
-                  var dlName = el.getAttribute('download') || 'download.bin';
-                  window.__androidDownloadBlob(href, dlName);
-                }
-              }, true);
+                window.__androidDownloadBlob = function(url, suggestedName) {
+                  if (!url || !window.AndroidShellBridge) return;
+                  fetch(url).then(function(res) {
+                    return res.blob();
+                  }).then(function(blob) {
+                    var reader = new FileReader();
+                    reader.onloadend = function() {
+                      var result = String(reader.result || '');
+                      var idx = result.indexOf(',');
+                      var b64 = idx >= 0 ? result.slice(idx + 1) : '';
+                      var mime = blob.type || 'application/octet-stream';
+                      var name = (suggestedName && suggestedName.trim()) ? suggestedName.trim() : 'download.bin';
+                      window.AndroidShellBridge.saveBase64File(name, mime, b64);
+                    };
+                    reader.readAsDataURL(blob);
+                  }).catch(function(err) {
+                    window.AndroidShellBridge.notifyBlobError(String(err || 'blob error'));
+                  });
+                };
 
-              var origAnchorClick = HTMLAnchorElement.prototype.click;
-              HTMLAnchorElement.prototype.click = function() {
-                var href = this.getAttribute('href') || this.href || '';
-                if (typeof href === 'string' && href.indexOf('blob:') === 0) {
-                  var dlName = this.getAttribute('download') || 'download.bin';
-                  window.__androidDownloadBlob(href, dlName);
-                  return;
-                }
-                return origAnchorClick.apply(this, arguments);
-              };
+                document.addEventListener('click', function(ev) {
+                  var el = ev.target;
+                  while (el && el.tagName !== 'A') {
+                    el = el.parentElement;
+                  }
+                  if (!el) return;
+                  var href = el.getAttribute('href') || el.href || '';
+                  if (typeof href === 'string' && href.indexOf('blob:') === 0) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    var dlName = el.getAttribute('download') || 'download.bin';
+                    window.__androidDownloadBlob(href, dlName);
+                  }
+                }, true);
 
-              var hasNativeVoices = false;
-              try {
-                hasNativeVoices = !!(window.speechSynthesis &&
-                  typeof window.speechSynthesis.getVoices === 'function' &&
-                  window.speechSynthesis.getVoices().length > 0);
-              } catch (e) {
-                hasNativeVoices = false;
+                var origAnchorClick = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function() {
+                  var href = this.getAttribute('href') || this.href || '';
+                  if (typeof href === 'string' && href.indexOf('blob:') === 0) {
+                    var dlName = this.getAttribute('download') || 'download.bin';
+                    window.__androidDownloadBlob(href, dlName);
+                    return;
+                  }
+                  return origAnchorClick.apply(this, arguments);
+                };
               }
 
-              if (!hasNativeVoices && window.AndroidShellBridge) {
+              if (!window.__androidTtsPolyfillInstalled) {
+                window.__androidTtsPolyfillInstalled = true;
+
                 var utterances = {};
                 var listeners = { voiceschanged: [] };
                 var nextId = 1;
