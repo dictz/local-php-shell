@@ -458,6 +458,29 @@ class MainActivity : AppCompatActivity() {
         return launchFileChooserWithCameraState(filePathCallback, params, includeCamera = acceptsMedia)
     }
 
+    private fun queryResolvedFileIntents(template: Intent, seenComponents: MutableSet<String>): List<Intent> {
+        val matches = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.queryIntentActivities(
+                template,
+                PackageManager.ResolveInfoFlags.of(0L)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.queryIntentActivities(template, 0)
+        }
+        val collected = mutableListOf<Intent>()
+        for (ri in matches) {
+            val ai = ri.activityInfo ?: continue
+            val pkg = ai.packageName ?: continue
+            val cls = ai.name ?: continue
+            if (pkg == packageName) continue
+            val key = "$pkg/$cls"
+            if (!seenComponents.add(key)) continue
+            collected.add(Intent(template).apply { setClassName(pkg, cls) })
+        }
+        return collected
+    }
+
     private fun launchFileChooserWithCameraState(
         filePathCallback: ValueCallback<Array<Uri>>,
         params: WebChromeClient.FileChooserParams?,
@@ -540,18 +563,6 @@ class MainActivity : AppCompatActivity() {
         val mimeTypes = normalizedTypes.filter { it.contains("/") && it != "*/*" }.distinct()
         val resolvedType = if (mimeTypes.size == 1) mimeTypes.first() else "*/*"
 
-        val openDocumentIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = resolvedType
-            if (mimeTypes.size > 1) {
-                putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
-            }
-            if (allowMultiple) {
-                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-            }
-        }
-        extraIntents.add(openDocumentIntent)
-
         val contentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = resolvedType
@@ -562,6 +573,21 @@ class MainActivity : AppCompatActivity() {
                 putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             }
         }
+
+        val openDocumentIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = resolvedType
+            if (mimeTypes.size > 1) {
+                putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
+            }
+            if (allowMultiple) {
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+        }
+
+        val seenComponents = mutableSetOf<String>()
+        extraIntents.addAll(queryResolvedFileIntents(contentIntent, seenComponents))
+        extraIntents.addAll(queryResolvedFileIntents(openDocumentIntent, seenComponents))
 
         val chooser = Intent.createChooser(contentIntent, "Choose action").apply {
             if (extraIntents.isNotEmpty()) {
