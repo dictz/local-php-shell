@@ -2,9 +2,11 @@ package dev.localphpshell
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -49,6 +51,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -85,6 +88,10 @@ class MainActivity : AppCompatActivity() {
     private var waitingForStoragePermission: Boolean = false
 
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingPhotoFile: File? = null
+    private var pendingPhotoUri: Uri? = null
+    private var pendingVideoFile: File? = null
+    private var pendingVideoUri: Uri? = null
     private var pendingMediaRequest: PermissionRequest? = null
 
     private var tts: TextToSpeech? = null
@@ -123,9 +130,60 @@ class MainActivity : AppCompatActivity() {
     ) { result ->
         val callback = fileChooserCallback
         fileChooserCallback = null
-        if (callback == null) return@registerForActivityResult
-        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
-        callback.onReceiveValue(uris)
+        val photoFile = pendingPhotoFile
+        val photoUri = pendingPhotoUri
+        val videoFile = pendingVideoFile
+        val videoUri = pendingVideoUri
+        pendingPhotoFile = null
+        pendingPhotoUri = null
+        pendingVideoFile = null
+        pendingVideoUri = null
+
+        if (callback == null) {
+            runCatching { photoFile?.delete() }
+            runCatching { videoFile?.delete() }
+            return@registerForActivityResult
+        }
+
+        if (result.resultCode != Activity.RESULT_OK) {
+            runCatching { photoFile?.delete() }
+            runCatching { videoFile?.delete() }
+            callback.onReceiveValue(null)
+            return@registerForActivityResult
+        }
+
+        val collected = mutableListOf<Uri>()
+        val data = result.data
+        val clip = data?.clipData
+        if (clip != null && clip.itemCount > 0) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { collected.add(it) }
+            }
+        } else if (data?.data != null) {
+            collected.add(data.data!!)
+        }
+
+        if (collected.isEmpty()) {
+            if (photoFile != null && photoUri != null && photoFile.exists() && photoFile.length() > 0L) {
+                collected.add(photoUri)
+                runCatching { videoFile?.delete() }
+            } else if (videoFile != null && videoUri != null && videoFile.exists() && videoFile.length() > 0L) {
+                collected.add(videoUri)
+                runCatching { photoFile?.delete() }
+            } else {
+                runCatching { photoFile?.delete() }
+                runCatching { videoFile?.delete() }
+            }
+        } else {
+            if (photoFile != null && (photoUri == null || !collected.contains(photoUri))) {
+                runCatching { photoFile.delete() }
+            }
+            if (videoFile != null && (videoUri == null || !collected.contains(videoUri))) {
+                runCatching { videoFile.delete() }
+            }
+        }
+
+        callback.onReceiveValue(if (collected.isEmpty()) null else collected.toTypedArray())
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -358,6 +416,131 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun openFileChooser(
+        filePathCallback: ValueCallback<Array<Uri>>?,
+        params: WebChromeClient.FileChooserParams?
+    ): Boolean {
+        fileChooserCallback?.onReceiveValue(null)
+        runCatching { pendingPhotoFile?.delete() }
+        runCatching { pendingVideoFile?.delete() }
+        pendingPhotoFile = null
+        pendingPhotoUri = null
+        pendingVideoFile = null
+        pendingVideoUri = null
+
+        fileChooserCallback = filePathCallback
+        if (filePathCallback == null) return false
+
+        val normalizedTypes = normalizeAcceptTypes(params?.acceptTypes)
+        val allowAny = normalizedTypes.isEmpty() || normalizedTypes.contains("*/*")
+        val acceptsImage = allowAny || normalizedTypes.any {
+            it.startsWith("image/") || it == ".jpg" || it == ".jpeg" || it == ".png" || it == ".webp"
+        }
+        val acceptsVideo = allowAny || normalizedTypes.any {
+            it.startsWith("video/") || it == ".mp4" || it == ".webm" || it == ".mov" || it == ".3gp"
+        }
+        val allowMultiple = params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val captureEnabled = params?.isCaptureEnabled == true
+
+        val captureDir = File(cacheDir, "camera_captures").apply { mkdirs() }
+        val authority = "$packageName.fileprovider"
+        val cameraIntents = mutableListOf<Intent>()
+
+        if (acceptsImage) {
+            val photoIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+            if (photoIntent.resolveActivity(packageManager) != null) {
+                val file = File(captureDir, "photo_${System.currentTimeMillis()}.jpg")
+                val uri = runCatching { FileProvider.getUriForFile(this, authority, file) }.getOrNull()
+                if (uri != null) {
+                    pendingPhotoFile = file
+                    pendingPhotoUri = uri
+                    photoIntent.putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                    photoIntent.clipData = ClipData.newRawUri("output", uri)
+                    photoIntent.addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    )
+                    cameraIntents.add(photoIntent)
+                }
+            }
+        }
+
+        if (acceptsVideo) {
+            val videoIntent = Intent(MediaStore.ACTION_VIDEO_CAPTURE)
+            if (videoIntent.resolveActivity(packageManager) != null) {
+                val file = File(captureDir, "video_${System.currentTimeMillis()}.mp4")
+                val uri = runCatching { FileProvider.getUriForFile(this, authority, file) }.getOrNull()
+                if (uri != null) {
+                    pendingVideoFile = file
+                    pendingVideoUri = uri
+                    videoIntent.putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                    videoIntent.clipData = ClipData.newRawUri("output", uri)
+                    videoIntent.addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    )
+                    cameraIntents.add(videoIntent)
+                }
+            }
+        }
+
+        if (captureEnabled && cameraIntents.isNotEmpty()) {
+            return try {
+                fileChooserLauncher.launch(cameraIntents.first())
+                true
+            } catch (_: ActivityNotFoundException) {
+                fileChooserCallback = null
+                false
+            }
+        }
+
+        val mimeTypes = normalizedTypes.filter { it.contains("/") && it != "*/*" }.distinct()
+        val contentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = if (mimeTypes.size == 1) mimeTypes.first() else "*/*"
+            if (mimeTypes.size > 1) {
+                putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
+            }
+            if (allowMultiple) {
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+        }
+
+        val chooser = Intent.createChooser(contentIntent, "Choose action").apply {
+            if (cameraIntents.isNotEmpty()) {
+                putExtra(Intent.EXTRA_INITIAL_INTENTS, cameraIntents.toTypedArray())
+            }
+        }
+
+        return try {
+            fileChooserLauncher.launch(chooser)
+            true
+        } catch (_: ActivityNotFoundException) {
+            fileChooserCallback = null
+            false
+        }
+    }
+
+    private fun normalizeAcceptTypes(rawTypes: Array<String>?): List<String> {
+        if (rawTypes == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (raw in rawTypes) {
+            for (part in raw.split(",")) {
+                val token = part.trim().lowercase(Locale.ROOT)
+                if (token.isEmpty()) continue
+                if (token.startsWith(".")) {
+                    out.add(token)
+                    val mapped = MimeTypeMap.getSingleton()
+                        .getMimeTypeFromExtension(token.removePrefix("."))
+                    if (!mapped.isNullOrBlank()) {
+                        out.add(mapped.lowercase(Locale.ROOT))
+                    }
+                } else {
+                    out.add(token)
+                }
+            }
+        }
+        return out.distinct()
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(): WebView {
         webView?.let { return it }
@@ -477,21 +660,7 @@ class MainActivity : AppCompatActivity() {
                 filePathCallback: ValueCallback<Array<Uri>>?,
                 fileChooserParams: FileChooserParams?
             ): Boolean {
-                fileChooserCallback?.onReceiveValue(null)
-                fileChooserCallback = filePathCallback
-                val chooserIntent = runCatching {
-                    fileChooserParams?.createIntent()
-                }.getOrNull() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                }
-                return try {
-                    fileChooserLauncher.launch(chooserIntent)
-                    true
-                } catch (_: ActivityNotFoundException) {
-                    fileChooserCallback = null
-                    false
-                }
+                return openFileChooser(filePathCallback, fileChooserParams)
             }
 
             override fun onJsAlert(
