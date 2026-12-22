@@ -122,8 +122,12 @@ class MainActivity : AppCompatActivity() {
         if (treeUri != null) {
             val resolved = resolveTreeUriToPath(treeUri)
             if (!resolved.isNullOrBlank() && File(resolved).isDirectory) {
-                ShellService.saveRootPath(this, resolved)
-                startShellService(resolved, restart = true)
+                if (ensureMyAppScaffold(resolved)) {
+                    ShellService.saveRootPath(this, resolved)
+                    startShellService(resolved, restart = true)
+                } else {
+                    showFolderErrorDialog("Could not create myapp/app.php in the selected folder.")
+                }
             } else {
                 showFolderErrorDialog("Could not resolve selected folder to a direct file path.")
             }
@@ -409,6 +413,7 @@ class MainActivity : AppCompatActivity() {
             intent?.removeExtra(ShellService.EXTRA_PICK_FOLDER)
             folderPickerLauncher.launch(null)
         } else {
+            ensureMyAppScaffold(saved)
             startShellService(saved, restart = false)
         }
     }
@@ -1297,6 +1302,49 @@ class MainActivity : AppCompatActivity() {
         }
         val candidate = File("/storage/$volume", rel)
         return candidate.absolutePath
+    }
+
+    private fun ensureMyAppScaffold(rootPath: String): Boolean {
+        return runCatching {
+            val myAppDir = File(rootPath, "myapp")
+            if (!myAppDir.exists() && !myAppDir.mkdirs()) {
+                return false
+            }
+            if (!myAppDir.isDirectory) return false
+
+            val appPhp = File(myAppDir, "app.php")
+            if (!appPhp.exists()) {
+                val defaultContent = """
+                    <?php
+                    header('Content-Type: text/html; charset=utf-8');
+
+                    ${'$'}exts = get_loaded_extensions();
+                    sort(${'$'}exts, SORT_NATURAL | SORT_FLAG_CASE);
+
+                    ?>
+                    <!doctype html>
+                    <html lang="ru">
+                    <head>
+                      <meta charset="utf-8">
+                      <meta name="viewport" content="width=device-width, initial-scale=1">
+                      <title>Проверка PHP</title>
+                    </head>
+                    <body>
+                      <h1>PHP <?= PHP_VERSION ?> работает</h1>
+                      <p>SQLite3: <?= class_exists('SQLite3') ? 'да' : 'нет' ?>, GD: <?= extension_loaded('gd') ? 'да' : 'нет' ?></p>
+                      <p id="js">JS не выполнился</p>
+                      <script>
+                        document.getElementById('js').textContent = 'JS работает (ES2024+: ' + (typeof Promise.withResolvers === 'function') + ')';
+                      </script>
+                      <hr>
+                      <?php echo implode("<br>", ${'$'}exts) . "<br>" ?>
+                    </body>
+                    </html>
+                """.trimIndent() + "\n"
+                appPhp.writeText(defaultContent, Charsets.UTF_8)
+            }
+            true
+        }.getOrDefault(false)
     }
 
     private fun initTts() {
