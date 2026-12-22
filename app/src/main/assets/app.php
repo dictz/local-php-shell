@@ -78,6 +78,7 @@ if (isset($_GET['action'])) {
   video { width: 100%; max-height: 180px; background: #000; border-radius: 4px; display: none; margin-top: 6px; }
   .meter-wrap { width: 100%; height: 10px; background: rgba(128,128,128,0.2); border-radius: 5px; overflow: hidden; margin-top: 6px; display: none; }
   .meter-bar { height: 100%; width: 0%; background: #2ea043; transition: width 0.05s linear; }
+  #clipPreview { max-width: 100%; max-height: 120px; border: 1px solid var(--border); border-radius: 4px; margin-top: 6px; display: none; }
 </style>
 </head>
 <body>
@@ -150,7 +151,12 @@ if (isset($_GET['action'])) {
     <button onclick="log('sys-log', 'Confirm: ' + confirm('Press OK or Cancel'))">Confirm</button>
     <button onclick="log('sys-log', 'Prompt: ' + prompt('Enter text:', 'Test'))">Prompt</button>
     <button onclick="window.print()">Print</button>
-    <button onclick="testClipboard()">Clipboard</button>
+  </div>
+  <div class="row">
+    <button onclick="testClipboardWriteText()">Copy Text</button>
+    <button onclick="testClipboardReadText()" class="sec">Paste Text</button>
+    <button onclick="testClipboardWriteImage()">Copy PNG</button>
+    <button onclick="testClipboardReadItems()" class="sec">Paste Item</button>
   </div>
   <div class="row">
     <a href="?test_get=123#hash" class="btn">GET + Hash</a>
@@ -163,6 +169,7 @@ if (isset($_GET['action'])) {
     <a href="intent://example.com" class="btn sec">intent:</a>
   </div>
   <div id="sys-log" class="log">GET: <?= htmlspecialchars(json_encode($_GET, JSON_UNESCAPED_UNICODE)) ?></div>
+  <img id="clipPreview" alt="Clipboard preview">
 </div>
 
 <!-- 5. STORAGE -->
@@ -181,6 +188,7 @@ let activeStream = null;
 let audioCtx = null;
 let animId = null;
 let lastBlobUrl = null;
+let lastClipPreviewUrl = null;
 
 // 1. Check PHP
 fetch('?action=ping')
@@ -374,13 +382,88 @@ function testTTS(isLong) {
   speechSynthesis.speak(u);
 }
 
-// 4. Clipboard
-async function testClipboard() {
+// 4. Clipboard (Text & PNG ClipboardItem)
+function hideClipPreview() {
+  const img = document.getElementById('clipPreview');
+  img.style.display = 'none';
+  if (lastClipPreviewUrl) {
+    URL.revokeObjectURL(lastClipPreviewUrl);
+    lastClipPreviewUrl = null;
+  }
+}
+
+async function testClipboardWriteText() {
+  hideClipPreview();
+  const sample = 'Clipboard test ' + new Date().toLocaleTimeString();
   try {
-    await navigator.clipboard.writeText('Clipboard test ' + Date.now());
-    log('sys-log', 'Text copied to clipboard');
+    await navigator.clipboard.writeText(sample);
+    log('sys-log', `Copied text: "${sample}"`);
   } catch (e) {
-    log('sys-log', 'Clipboard API Error: ' + e.message);
+    log('sys-log', 'Clipboard writeText error: ' + e.message);
+  }
+}
+
+async function testClipboardReadText() {
+  hideClipPreview();
+  try {
+    const text = await navigator.clipboard.readText();
+    log('sys-log', text ? `Read text (${text.length} chars):\n${text}` : 'Clipboard text is empty');
+  } catch (e) {
+    log('sys-log', 'Clipboard readText error: ' + e.message);
+  }
+}
+
+async function testClipboardWriteImage() {
+  hideClipPreview();
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 180;
+    canvas.height = 60;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#0066cc';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.fillText('PNG Clip ' + new Date().toLocaleTimeString(), 12, 35);
+
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    const item = new ClipboardItem({ 'image/png': blob });
+    await navigator.clipboard.write([item]);
+    log('sys-log', `Copied PNG image (${blob.size} bytes) to clipboard`);
+  } catch (e) {
+    log('sys-log', 'Clipboard write PNG error: ' + e.message);
+  }
+}
+
+async function testClipboardReadItems() {
+  hideClipPreview();
+  try {
+    const items = await navigator.clipboard.read();
+    if (!items || !items.length) {
+      log('sys-log', 'Clipboard is empty');
+      return;
+    }
+    const item = items[0];
+    const types = item.types || [];
+    const imgType = types.find(t => t.startsWith('image/'));
+    if (imgType) {
+      const blob = await item.getType(imgType);
+      lastClipPreviewUrl = URL.createObjectURL(blob);
+      const img = document.getElementById('clipPreview');
+      img.src = lastClipPreviewUrl;
+      img.style.display = 'block';
+      log('sys-log', `Read clipboard image: ${imgType} (${blob.size} bytes)`);
+      return;
+    }
+    if (types.includes('text/plain')) {
+      const blob = await item.getType('text/plain');
+      const text = await blob.text();
+      log('sys-log', `Read clipboard item [text/plain]:\n${text}`);
+      return;
+    }
+    log('sys-log', 'Read clipboard types: ' + types.join(', '));
+  } catch (e) {
+    log('sys-log', 'Clipboard read() error: ' + e.message);
   }
 }
 
