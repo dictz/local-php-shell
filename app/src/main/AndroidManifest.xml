@@ -82,7 +82,7 @@
         <service
             android:name=".ShellService"
             android:exported="false"
-            android:foregroundServiceType="specialUse|microphone">
+            android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local embedded PHP HTTP server for user-selected web directory" />
