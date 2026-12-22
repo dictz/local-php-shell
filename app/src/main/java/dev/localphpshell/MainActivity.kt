@@ -28,6 +28,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.util.Base64
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -71,6 +72,7 @@ import java.net.URLDecoder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -97,10 +99,27 @@ class MainActivity : AppCompatActivity() {
     private var pendingVideoUri: Uri? = null
     private var pendingMediaRequest: PermissionRequest? = null
 
+    private data class TtsUtteranceTask(
+        val id: String,
+        val chunks: MutableList<String>,
+        val lang: String,
+        val voiceId: String,
+        val rate: Float,
+        val pitch: Float,
+        val volume: Float,
+        var started: Boolean = false,
+        var startTimeMs: Long = 0L
+    )
+
     private var tts: TextToSpeech? = null
     @Volatile
     private var ttsReady: Boolean = false
-    private val ttsStartTimes = ConcurrentHashMap<String, Long>()
+    @Volatile
+    private var ttsPaused: Boolean = false
+    private val ttsQueue = ConcurrentLinkedQueue<TtsUtteranceTask>()
+    private val ttsActiveTasks = ConcurrentHashMap<String, TtsUtteranceTask>()
+    @Volatile
+    private var ttsCurrentTask: TtsUtteranceTask? = null
 
     private val polyfillJs: String by lazy {
         runCatching {
@@ -342,6 +361,10 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         runCatching { unregisterReceiver(shellReceiver) }
         abortAllChunkedTransfers()
+        ttsPaused = false
+        ttsQueue.clear()
+        ttsActiveTasks.clear()
+        ttsCurrentTask = null
         tts?.stop()
         tts?.shutdown()
         tts = null
@@ -474,6 +497,7 @@ class MainActivity : AppCompatActivity() {
 
         return launchFileChooserWithCameraState(filePathCallback, params, includeCamera = acceptsMedia)
     }
+
 
 
     private fun queryResolvedEntries(
@@ -943,6 +967,7 @@ class MainActivity : AppCompatActivity() {
     }
 
 
+
     private fun destroyWebView() {
         val wv = webView ?: return
         webView = null
@@ -1124,14 +1149,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun confirmDownload(fileName: String, onConfirmed: () -> Unit) {
+    private fun confirmDownload(
+        fileName: String,
+        onCancelled: (() -> Unit)? = null,
+        onConfirmed: () -> Unit
+    ) {
         mainHandler.post {
-            if (isFinishing || isDestroyed) return@post
+            if (isFinishing || isDestroyed) {
+                onCancelled?.invoke()
+                return@post
+            }
             AlertDialog.Builder(this)
                 .setTitle("Download File")
                 .setMessage("Save \"$fileName\" to Downloads?")
                 .setPositiveButton("Download") { _, _ -> onConfirmed() }
-                .setNegativeButton("Cancel", null)
+                .setNegativeButton("Cancel") { _, _ -> onCancelled?.invoke() }
+                .setOnCancelListener { onCancelled?.invoke() }
                 .show()
         }
     }
@@ -1407,38 +1440,65 @@ class MainActivity : AppCompatActivity() {
             if (ttsReady) {
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        if (utteranceId == null) return
-                        ttsStartTimes[utteranceId] = System.currentTimeMillis()
-                        dispatchTtsEvent(utteranceId, "start", null, 0L)
+                        val baseId = utteranceId?.substringBefore(':') ?: return
+                        val task = ttsActiveTasks[baseId] ?: return
+                        if (!task.started) {
+                            task.started = true
+                            task.startTimeMs = System.currentTimeMillis()
+                            dispatchTtsEvent(baseId, "start", null, 0L)
+                        }
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        if (utteranceId == null) return
-                        val elapsed = computeElapsedMs(utteranceId)
-                        dispatchTtsEvent(utteranceId, "end", null, elapsed)
+                        val baseId = utteranceId?.substringBefore(':') ?: return
+                        val task = ttsActiveTasks[baseId] ?: return
+                        if (ttsPaused) return
+
+                        if (task.chunks.isNotEmpty()) {
+                            task.chunks.removeAt(0)
+                        }
+                        if (task.chunks.isNotEmpty()) {
+                            speakCurrentTtsChunk(task)
+                        } else {
+                            ttsActiveTasks.remove(baseId)
+                            if (ttsCurrentTask?.id == baseId) ttsCurrentTask = null
+                            val elapsed = if (task.startTimeMs > 0L) {
+                                (System.currentTimeMillis() - task.startTimeMs).coerceAtLeast(0L)
+                            } else 0L
+                            dispatchTtsEvent(baseId, "end", null, elapsed)
+                            processNextTtsTask()
+                        }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        if (utteranceId == null) return
-                        val elapsed = computeElapsedMs(utteranceId)
-                        dispatchTtsEvent(utteranceId, "error", "synthesis-failed", elapsed)
+                        handleTtsChunkError(utteranceId, "synthesis-failed")
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
-                        if (utteranceId == null) return
-                        val elapsed = computeElapsedMs(utteranceId)
-                        dispatchTtsEvent(utteranceId, "error", "synthesis-failed", elapsed)
+                        val code = when (errorCode) {
+                            TextToSpeech.ERROR_NETWORK, TextToSpeech.ERROR_NETWORK_TIMEOUT -> "network"
+                            TextToSpeech.ERROR_NOT_INSTALLED_YET -> "language-unavailable"
+                            TextToSpeech.ERROR_INVALID_REQUEST -> "invalid-argument"
+                            else -> "synthesis-failed"
+                        }
+                        handleTtsChunkError(utteranceId, code)
                     }
 
                     override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                        if (utteranceId == null) return
-                        val elapsed = computeElapsedMs(utteranceId)
+                        if (ttsPaused) return
+                        val baseId = utteranceId?.substringBefore(':') ?: return
+                        val task = ttsActiveTasks.remove(baseId) ?: return
+                        if (ttsCurrentTask?.id == baseId) ttsCurrentTask = null
+                        val elapsed = if (task.startTimeMs > 0L) {
+                            (System.currentTimeMillis() - task.startTimeMs).coerceAtLeast(0L)
+                        } else 0L
                         if (interrupted) {
-                            dispatchTtsEvent(utteranceId, "error", "interrupted", elapsed)
+                            dispatchTtsEvent(baseId, "error", "interrupted", elapsed)
                         } else {
-                            dispatchTtsEvent(utteranceId, "end", null, elapsed)
+                            dispatchTtsEvent(baseId, "end", null, elapsed)
                         }
+                        processNextTtsTask()
                     }
                 })
                 mainHandler.post {
@@ -1446,14 +1506,94 @@ class MainActivity : AppCompatActivity() {
                         "window.__androidTtsVoicesChanged && window.__androidTtsVoicesChanged();",
                         null
                     )
+                    processNextTtsTask()
                 }
             }
         }
     }
 
-    private fun computeElapsedMs(id: String): Long {
-        val started = ttsStartTimes.remove(id) ?: return 0L
-        return (System.currentTimeMillis() - started).coerceAtLeast(0L)
+    private fun handleTtsChunkError(utteranceId: String?, errCode: String) {
+        if (ttsPaused) return
+        val baseId = utteranceId?.substringBefore(':') ?: return
+        val task = ttsActiveTasks.remove(baseId) ?: return
+        if (ttsCurrentTask?.id == baseId) ttsCurrentTask = null
+        val elapsed = if (task.startTimeMs > 0L) {
+            (System.currentTimeMillis() - task.startTimeMs).coerceAtLeast(0L)
+        } else 0L
+        dispatchTtsEvent(baseId, "error", errCode, elapsed)
+        processNextTtsTask()
+    }
+
+    private fun splitTextForTts(text: String, maxLen: Int = 1500): MutableList<String> {
+        val result = mutableListOf<String>()
+        var remaining = text.trim()
+        while (remaining.length > maxLen) {
+            var cut = remaining.lastIndexOf('.', maxLen)
+            if (cut < maxLen / 2) cut = remaining.lastIndexOf('!', maxLen)
+            if (cut < maxLen / 2) cut = remaining.lastIndexOf('?', maxLen)
+            if (cut < maxLen / 2) cut = remaining.lastIndexOf('\n', maxLen)
+            if (cut < maxLen / 2) cut = remaining.lastIndexOf(' ', maxLen)
+            if (cut <= 0) cut = maxLen
+            result.add(remaining.substring(0, cut + 1).trim())
+            remaining = remaining.substring(cut + 1).trim()
+        }
+        if (remaining.isNotEmpty()) result.add(remaining)
+        return result
+    }
+
+    private fun formatEnglishVoiceName(voice: Voice): String {
+        val baseLabel = voice.locale.getDisplayName(Locale.ENGLISH)
+            .replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ENGLISH) else it.toString() }
+        val tag = voice.name
+            .substringAfter("-x-", "")
+            .ifBlank { voice.name.substringAfterLast('-') }
+        return if (tag.isNotBlank() && !baseLabel.contains(tag, ignoreCase = true)) {
+            "$baseLabel ($tag)"
+        } else {
+            baseLabel
+        }
+    }
+
+    private fun processNextTtsTask() {
+        mainHandler.post {
+            if (!ttsReady || ttsPaused || ttsCurrentTask != null) return@post
+            val next = ttsQueue.poll() ?: return@post
+            if (!ttsActiveTasks.containsKey(next.id)) {
+                processNextTtsTask()
+                return@post
+            }
+            ttsCurrentTask = next
+            speakCurrentTtsChunk(next)
+        }
+    }
+
+    private fun speakCurrentTtsChunk(task: TtsUtteranceTask) {
+        mainHandler.post {
+            val engine = tts ?: return@post
+            val chunk = task.chunks.firstOrNull() ?: return@post
+
+            var voiceApplied = false
+            if (task.voiceId.isNotBlank()) {
+                val match = runCatching { engine.voices }.getOrNull()?.firstOrNull { v ->
+                    v.name.equals(task.voiceId, ignoreCase = true) ||
+                        formatEnglishVoiceName(v).equals(task.voiceId, ignoreCase = true)
+                }
+                if (match != null) {
+                    voiceApplied = runCatching { engine.voice = match; true }.getOrDefault(false)
+                }
+            }
+            if (!voiceApplied && task.lang.isNotBlank()) {
+                runCatching { engine.language = Locale.forLanguageTag(task.lang) }
+            }
+
+            engine.setSpeechRate(task.rate.coerceIn(0.1f, 4.0f))
+            engine.setPitch(task.pitch.coerceIn(0.1f, 2.0f))
+            val params = Bundle().apply {
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, task.volume.coerceIn(0f, 1f))
+            }
+            val chunkId = "${task.id}:${task.chunks.size}"
+            engine.speak(chunk, TextToSpeech.QUEUE_FLUSH, params, chunkId)
+        }
     }
 
     private fun dispatchTtsEvent(id: String, type: String, errCode: String?, elapsedMs: Long) {
@@ -1485,7 +1625,17 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun requestBlobDownload(blobUrl: String, suggestedName: String) {
             val clean = sanitizeFileName(suggestedName.ifBlank { "download" })
-            confirmDownload(clean) {
+            confirmDownload(
+                fileName = clean,
+                onCancelled = {
+                    mainHandler.post {
+                        webView?.evaluateJavascript(
+                            "window.__androidCancelBlob && window.__androidCancelBlob(${JSONObject.quote(blobUrl)});",
+                            null
+                        )
+                    }
+                }
+            ) {
                 mainHandler.post {
                     webView?.evaluateJavascript(
                         "window.__androidStreamBlob && window.__androidStreamBlob(${JSONObject.quote(blobUrl)}, ${JSONObject.quote(clean)});",
@@ -1549,13 +1699,14 @@ class MainActivity : AppCompatActivity() {
             if (!ttsReady || engine == null) return "[]"
             val arr = JSONArray()
             val voices = runCatching { engine.voices }.getOrNull().orEmpty()
+            val defaultName = runCatching { engine.defaultVoice?.name }.getOrNull()
             for (v in voices) {
                 val obj = JSONObject()
                 obj.put("voiceURI", v.name)
-                obj.put("name", v.name)
+                obj.put("name", formatEnglishVoiceName(v))
                 obj.put("lang", v.locale.toLanguageTag())
                 obj.put("localService", !v.isNetworkConnectionRequired)
-                obj.put("default", v.locale == Locale.getDefault())
+                obj.put("default", if (defaultName != null) v.name == defaultName else v.locale == Locale.getDefault())
                 arr.put(obj)
             }
             return arr.toString()
@@ -1571,33 +1722,61 @@ class MainActivity : AppCompatActivity() {
             pitch: Double,
             volume: Double
         ) {
-            val engine = tts
-            if (!ttsReady || engine == null) {
+            if (!ttsReady || tts == null) {
                 dispatchTtsEvent(id, "error", "synthesis-unavailable", 0L)
                 return
             }
+            ttsPaused = false
+            val chunks = splitTextForTts(text, 1500)
+            val task = TtsUtteranceTask(
+                id = id,
+                chunks = chunks,
+                lang = lang,
+                voiceId = voiceName,
+                rate = rate.toFloat(),
+                pitch = pitch.toFloat(),
+                volume = volume.toFloat()
+            )
+            ttsActiveTasks[id] = task
+            ttsQueue.offer(task)
+            if (ttsCurrentTask == null) {
+                processNextTtsTask()
+            }
+        }
+
+        @JavascriptInterface
+        fun ttsPause() {
             mainHandler.post {
-                if (voiceName.isNotBlank()) {
-                    val match = runCatching { engine.voices }.getOrNull()
-                        ?.firstOrNull { it.name == voiceName }
-                    if (match != null) {
-                        runCatching { engine.voice = match }
-                    }
-                } else if (lang.isNotBlank()) {
-                    runCatching { engine.language = Locale.forLanguageTag(lang) }
+                val task = ttsCurrentTask ?: return@post
+                if (!ttsReady || ttsPaused) return@post
+                ttsPaused = true
+                tts?.stop()
+                dispatchTtsEvent(task.id, "pause", null, 0L)
+            }
+        }
+
+        @JavascriptInterface
+        fun ttsResume() {
+            mainHandler.post {
+                if (!ttsReady || !ttsPaused) return@post
+                ttsPaused = false
+                val task = ttsCurrentTask
+                if (task != null) {
+                    dispatchTtsEvent(task.id, "resume", null, 0L)
+                    speakCurrentTtsChunk(task)
+                } else {
+                    processNextTtsTask()
                 }
-                engine.setSpeechRate(rate.toFloat().coerceIn(0.1f, 4.0f))
-                engine.setPitch(pitch.toFloat().coerceIn(0.1f, 2.0f))
-                val params = Bundle().apply {
-                    putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.toFloat().coerceIn(0f, 1f))
-                }
-                engine.speak(text, TextToSpeech.QUEUE_ADD, params, id)
             }
         }
 
         @JavascriptInterface
         fun ttsCancel() {
             mainHandler.post {
+                ttsPaused = false
+                ttsQueue.clear()
+                ttsActiveTasks.clear()
+                ttsCurrentTask = null
                 tts?.stop()
             }
         }
