@@ -3,4 +3,7 @@
     <cache-path
         name="camera_captures"
         path="camera_captures/" />
+    <cache-path
+        name="clipboard_media"
+        path="clipboard_media/" />
 </paths>
