@@ -18,11 +18,14 @@ if (isset($_GET['action'])) {
         header('Content-Type: application/json; charset=utf-8');
         $res = [];
         if (!empty($_FILES['files'])) {
-            foreach ($_FILES['files']['name'] as $i => $name) {
+            $names = (array)$_FILES['files']['name'];
+            $sizes = (array)$_FILES['files']['size'];
+            $errs  = (array)$_FILES['files']['error'];
+            foreach ($names as $i => $name) {
                 $res[] = [
                     'name' => $name,
-                    'size' => $_FILES['files']['size'][$i],
-                    'err'  => $_FILES['files']['error'][$i]
+                    'size' => $sizes[$i] ?? 0,
+                    'err'  => $errs[$i] ?? 0
                 ];
             }
         }
@@ -69,6 +72,8 @@ if (isset($_GET['action'])) {
   button.sec, a.btn.sec { background: var(--sec); }
   button:active, a.btn:active { opacity: 0.8; }
   input[type="file"] { font-size: 12px; max-width: 100%; }
+  select { max-width: 240px; padding: 5px 8px; border-radius: 5px; background: var(--card); color: var(--text); border: 1px solid var(--border); font-size: 13px; }
+  label { font-size: 13px; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .log { font-family: monospace; font-size: 12px; background: rgba(128,128,128,0.1); padding: 6px; border-radius: 4px; white-space: pre-wrap; word-break: break-all; margin-top: 6px; }
   video { width: 100%; max-height: 180px; background: #000; border-radius: 4px; display: none; margin-top: 6px; }
   .meter-wrap { width: 100%; height: 10px; background: rgba(128,128,128,0.2); border-radius: 5px; overflow: hidden; margin-top: 6px; display: none; }
@@ -79,7 +84,10 @@ if (isset($_GET['action'])) {
 
 <h2>
   <span>PHP + WebView Diagnostics</span>
-  <button onclick="location.reload()">↻ Reload</button>
+  <div class="row" style="margin:0;">
+    <button onclick="location.href = location.pathname" class="sec">Reset URL</button>
+    <button onclick="location.reload()">↻ Reload</button>
+  </div>
 </h2>
 
 <!-- 1. PHP & SERVER -->
@@ -96,8 +104,15 @@ if (isset($_GET['action'])) {
     <button onclick="uploadFiles()">Upload to PHP</button>
   </div>
   <div class="row">
-    <a href="?action=download" class="btn">Download from PHP (Header)</a>
-    <button onclick="downloadBlob()">JS Blob</button>
+    <label>Camera Photo:
+      <input type="file" accept="image/*" capture="environment" onchange="logCapture(this)">
+    </label>
+  </div>
+  <div class="row">
+    <a href="?action=download" class="btn">PHP (Header)</a>
+    <a href="?action=download" download class="btn sec">PHP (attr download)</a>
+    <button onclick="downloadBlob()">JS Blob (DOM)</button>
+    <button onclick="downloadDetachedLargeBlob()">Detached 2MB Blob + Revoke</button>
     <button onclick="downloadDataUrl()" class="sec">JS DataURL</button>
   </div>
   <div id="file-log" class="log">Waiting for file actions...</div>
@@ -111,7 +126,16 @@ if (isset($_GET['action'])) {
     <button onclick="testMedia({video: false, audio: true})">Microphone (Std)</button>
     <button onclick="testMedia({video: false, audio: {echoCancellation:false, noiseSuppression:false, autoGainControl:false}})">Microphone (Raw)</button>
     <button onclick="stopMedia()" class="sec">Stop</button>
-    <button onclick="testTTS()">TTS</button>
+  </div>
+  <div class="row">
+    <select id="ttsVoiceSelect">
+      <option value="">Default voice</option>
+    </select>
+    <button onclick="testTTS(false)">TTS Short</button>
+    <button onclick="testTTS(true)">TTS Long (5000 chars)</button>
+    <button onclick="speechSynthesis.pause()" class="sec">Pause</button>
+    <button onclick="speechSynthesis.resume()" class="sec">Resume</button>
+    <button onclick="speechSynthesis.cancel()" class="sec">Cancel</button>
   </div>
   <video id="vid" autoplay playsinline muted></video>
   <div id="meterWrap" class="meter-wrap"><div id="meterBar" class="meter-bar"></div></div>
@@ -175,7 +199,7 @@ fetch('?action=ping')
 // 2. Upload files to server
 async function uploadFiles() {
   const input = document.getElementById('fileInput');
-  if (!input.files.length) return log('file-log', 'Select at least 1 file first!');
+  if (!input.files.length) return log('file-log', 'Select 1+ files first!');
   const fd = new FormData();
   for (const f of input.files) fd.append('files[]', f);
   log('file-log', 'Uploading...');
@@ -188,7 +212,12 @@ async function uploadFiles() {
   }
 }
 
-// Download via JS Blob
+function logCapture(input) {
+  const f = input.files && input.files[0];
+  log('file-log', f ? `Captured: ${f.name} (${f.size} bytes, ${f.type || 'unknown'})` : 'Capture cancelled');
+}
+
+// Download via JS Blob (attached to DOM)
 function downloadBlob() {
   if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
   const blob = new Blob(['JS Blob Test: ' + new Date().toISOString()], { type: 'text/plain;charset=utf-8' });
@@ -199,7 +228,25 @@ function downloadBlob() {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  log('file-log', 'Triggered JS Blob download:\n' + lastBlobUrl);
+  log('file-log', 'Triggered DOM JS Blob download (js_blob_test.txt)');
+}
+
+// Download via Detached 2MB Blob + Immediate Revoke (tests polyfill prototype hook & chunking)
+function downloadDetachedLargeBlob() {
+  const size = 2 * 1024 * 1024; // 2 MB (8 chunks x 256 KB)
+  const buf = new Uint8Array(size);
+  for (let i = 0; i < size; i += 4096) buf[i] = i & 0xff;
+  const blob = new Blob([buf], { type: 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'тест_большой_файл_2MB.bin';
+  // Deliberately NOT appended to document.body + revoked immediately
+  a.click();
+  URL.revokeObjectURL(url);
+
+  log('file-log', 'Triggered detached 2MB Blob + immediate revokeObjectURL (тест_большой_файл_2MB.bin)');
 }
 
 // Download via Data URL
@@ -209,9 +256,7 @@ function downloadDataUrl() {
   const a = document.createElement('a');
   a.href = dataUrl;
   a.download = 'js_dataurl_test.txt';
-  document.body.appendChild(a);
   a.click();
-  a.remove();
   log('file-log', 'Triggered JS DataURL download (js_dataurl_test.txt)');
 }
 
@@ -285,12 +330,48 @@ function stopMedia() {
   log('media-log', 'Media stopped');
 }
 
-function testTTS() {
+// TTS Voices & Playback
+function populateVoices() {
+  if (!('speechSynthesis' in window)) return;
+  const sel = document.getElementById('ttsVoiceSelect');
+  if (!sel) return;
+  const voices = speechSynthesis.getVoices();
+  sel.innerHTML = '<option value="">Default voice (' + voices.length + ')</option>';
+  voices.forEach((v, idx) => {
+    const opt = document.createElement('option');
+    opt.value = idx;
+    opt.textContent = `${v.name} [${v.lang}]`;
+    sel.appendChild(opt);
+  });
+}
+
+if ('speechSynthesis' in window) {
+  populateVoices();
+  speechSynthesis.addEventListener('voiceschanged', populateVoices);
+}
+
+function testTTS(isLong) {
   if (!('speechSynthesis' in window)) return log('media-log', 'speechSynthesis is not supported');
-  const u = new SpeechSynthesisUtterance('Testing text to speech inside WebView');
-  u.lang = 'en-US';
+  const baseText = 'Testing text to speech inside Android WebView with English voice names and chunked playback. ';
+  const text = isLong ? baseText.repeat(60) : baseText; // ~5160 chars for long test
+  const u = new SpeechSynthesisUtterance(text);
+
+  const voices = speechSynthesis.getVoices();
+  const selIdx = document.getElementById('ttsVoiceSelect')?.value;
+  if (selIdx !== '' && voices[selIdx]) {
+    u.voice = voices[selIdx];
+    u.lang = voices[selIdx].lang;
+  } else {
+    u.lang = 'en-US';
+  }
+
+  u.onstart = () => log('media-log', `TTS started (${text.length} chars) | voice: ${u.voice ? u.voice.name : 'default'}`);
+  u.onpause = () => log('media-log', 'TTS paused');
+  u.onresume = () => log('media-log', 'TTS resumed');
+  u.onend = (e) => log('media-log', `TTS finished in ${e.elapsedTime.toFixed(2)}s`);
+  u.onerror = (e) => log('media-log', `TTS error: ${e.error}`);
+
   speechSynthesis.speak(u);
-  log('media-log', 'TTS started (voices available: ' + speechSynthesis.getVoices().length + ')');
 }
 
 // 4. Clipboard
