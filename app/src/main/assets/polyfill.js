@@ -2,14 +2,61 @@
   if (window.__androidShellPolyfillInstalled) return;
   window.__androidShellPolyfillInstalled = true;
 
-  if (window.AndroidShellBridge && typeof window.AndroidShellBridge.printPage === 'function') {
+  var bridge = window.AndroidShellBridge;
+
+  // --- 1. Печать ---
+  if (bridge && typeof bridge.printPage === 'function') {
     window.print = function() {
-      window.AndroidShellBridge.printPage();
+      bridge.printPage();
     };
   }
 
+  // --- 2. Скачивание Blob / Data URL и защита от раннего revokeObjectURL ---
   var pendingBlobs = Object.create(null);
   var origRevoke = URL.revokeObjectURL;
+
+  function storePendingBlob(url, blob) {
+    pendingBlobs[url] = blob;
+    // Страховочный таймаут (5 минут), если скачивание зависло без вызова cancel/stream
+    setTimeout(function() {
+      if (pendingBlobs[url] === blob) {
+        delete pendingBlobs[url];
+      }
+    }, 300000);
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    var comma = dataUrl.indexOf(',');
+    if (comma < 0) throw new Error('Invalid data URL');
+    var meta = dataUrl.slice(5, comma);
+    var payload = dataUrl.slice(comma + 1);
+    var mime = meta.split(';')[0] || 'application/octet-stream';
+    var isBase64 = /;base64/i.test(meta);
+    var raw = isBase64 ? atob(payload) : decodeURIComponent(payload);
+    var bytes = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) {
+      bytes[i] = raw.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  }
+
+  function resolveUrlToBlob(url) {
+    if (pendingBlobs[url]) {
+      return Promise.resolve(pendingBlobs[url]);
+    }
+    if (url.toLowerCase().indexOf('data:') === 0) {
+      return new Promise(function(resolve, reject) {
+        try {
+          resolve(dataUrlToBlob(url));
+        } catch (err) {
+          reject(err);
+        }
+      });
+    }
+    return fetch(url).then(function(resp) {
+      return resp.blob();
+    });
+  }
 
   URL.revokeObjectURL = function(url) {
     var key = String(url || '');
@@ -24,40 +71,34 @@
   };
 
   window.__androidDownloadBlob = function(blobUrl, suggestedName) {
-    if (!window.AndroidShellBridge || !window.AndroidShellBridge.requestBlobDownload) return;
+    if (!bridge || !bridge.requestBlobDownload) return;
     var url = String(blobUrl || '');
     var name = String(suggestedName || 'download');
 
-    fetch(url).then(function(resp) {
-      return resp.blob();
-    }).then(function(blob) {
-      pendingBlobs[url] = blob;
-      window.AndroidShellBridge.requestBlobDownload(url, name);
+    resolveUrlToBlob(url).then(function(blob) {
+      storePendingBlob(url, blob);
+      bridge.requestBlobDownload(url, name);
     }).catch(function() {
-      window.AndroidShellBridge.requestBlobDownload(url, name);
+      bridge.requestBlobDownload(url, name);
     });
   };
 
   window.__androidStreamBlob = function(blobUrl, fileName) {
     var url = String(blobUrl || '');
-    var blobPromise = pendingBlobs[url]
-      ? Promise.resolve(pendingBlobs[url])
-      : fetch(url).then(function(resp) { return resp.blob(); });
-
-    blobPromise.then(function(blob) {
+    resolveUrlToBlob(url).then(function(blob) {
       delete pendingBlobs[url];
-      if (!window.AndroidShellBridge || !window.AndroidShellBridge.beginChunkedDownload) return;
+      if (!bridge || !bridge.beginChunkedDownload) return;
 
       var mime = blob.type || 'application/octet-stream';
-      var transferId = window.AndroidShellBridge.beginChunkedDownload(fileName || 'download', mime);
+      var transferId = bridge.beginChunkedDownload(fileName || 'download', mime);
       if (!transferId) return;
 
-      var chunkSize = 256 * 1024; // 256 KB (~340 KB в Base64) для безопасной передачи через Binder
+      var chunkSize = 256 * 1024;
       var offset = 0;
 
       function readNext() {
         if (offset >= blob.size) {
-          window.AndroidShellBridge.finishChunkedDownload(transferId);
+          bridge.finishChunkedDownload(transferId);
           return;
         }
         var slice = blob.slice(offset, offset + chunkSize);
@@ -67,14 +108,14 @@
           var dataUrl = String(reader.result || '');
           var comma = dataUrl.indexOf(',');
           var b64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
-          if (window.AndroidShellBridge.appendChunk(transferId, b64)) {
+          if (bridge.appendChunk(transferId, b64)) {
             readNext();
           } else {
-            window.AndroidShellBridge.abortChunkedDownload(transferId);
+            bridge.abortChunkedDownload(transferId);
           }
         };
         reader.onerror = function() {
-          window.AndroidShellBridge.abortChunkedDownload(transferId);
+          bridge.abortChunkedDownload(transferId);
         };
         reader.readAsDataURL(slice);
       }
@@ -107,9 +148,9 @@
                       parsed.origin === window.location.origin;
 
         if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLocal) {
-          if (window.AndroidShellBridge && typeof window.AndroidShellBridge.downloadInternalUrl === 'function') {
+          if (bridge && typeof bridge.downloadInternalUrl === 'function') {
             if (e) e.preventDefault();
-            window.AndroidShellBridge.downloadInternalUrl(parsed.href, fileName);
+            bridge.downloadInternalUrl(parsed.href, fileName);
             return true;
           }
         }
@@ -136,8 +177,10 @@
     return origClick.apply(this, arguments);
   };
 
+  // --- 3. Web Speech API (TTS) ---
   var utterances = Object.create(null);
   var idCounter = 0;
+  var cachedVoices = null;
 
   function makeUtteranceEvent(type, u, errCode, elapsedMs) {
     return {
@@ -232,12 +275,17 @@
     },
     paused: false,
     getVoices: function() {
+      if (cachedVoices !== null) return cachedVoices;
       try {
-        if (!window.AndroidShellBridge || typeof window.AndroidShellBridge.ttsGetVoices !== 'function') {
+        if (!bridge || typeof bridge.ttsGetVoices !== 'function') {
           return [];
         }
-        var raw = window.AndroidShellBridge.ttsGetVoices();
-        return JSON.parse(raw || '[]');
+        var raw = bridge.ttsGetVoices();
+        var parsed = JSON.parse(raw || '[]');
+        if (parsed.length > 0) {
+          cachedVoices = parsed;
+        }
+        return parsed;
       } catch (_) {
         return [];
       }
@@ -257,7 +305,7 @@
         return;
       }
 
-      if (!window.AndroidShellBridge || typeof window.AndroidShellBridge.ttsSpeak !== 'function') {
+      if (!bridge || typeof bridge.ttsSpeak !== 'function') {
         setTimeout(function() {
           window.__androidTtsEvent(id, 'error', 'synthesis-unavailable', 0);
         }, 0);
@@ -268,7 +316,7 @@
         ? String(u.voice.voiceURI || u.voice.name)
         : '';
 
-      window.AndroidShellBridge.ttsSpeak(
+      bridge.ttsSpeak(
         id,
         text,
         String(u.lang || ''),
@@ -284,26 +332,29 @@
       for (var i = 0; i < pendingIds.length; i++) {
         window.__androidTtsEvent(pendingIds[i], 'error', 'interrupted', 0);
       }
-      if (window.AndroidShellBridge && typeof window.AndroidShellBridge.ttsCancel === 'function') {
-        window.AndroidShellBridge.ttsCancel();
+      if (bridge && typeof bridge.ttsCancel === 'function') {
+        bridge.ttsCancel();
       }
     },
     pause: function() {
+      if (!this.speaking || this.paused) return;
       this.paused = true;
-      if (window.AndroidShellBridge && typeof window.AndroidShellBridge.ttsPause === 'function') {
-        window.AndroidShellBridge.ttsPause();
+      if (bridge && typeof bridge.ttsPause === 'function') {
+        bridge.ttsPause();
       }
     },
     resume: function() {
+      if (!this.paused) return;
       this.paused = false;
-      if (window.AndroidShellBridge && typeof window.AndroidShellBridge.ttsResume === 'function') {
-        window.AndroidShellBridge.ttsResume();
+      if (bridge && typeof bridge.ttsResume === 'function') {
+        bridge.ttsResume();
       }
     }
   };
   attachEventTarget(synth);
 
   window.__androidTtsVoicesChanged = function() {
+    cachedVoices = null;
     synth.dispatchEvent({ type: 'voiceschanged', target: synth });
   };
 
@@ -315,5 +366,125 @@
     });
   } catch (_) {
     window.speechSynthesis = synth;
+  }
+
+  // --- 4. Clipboard API (текст + изображения) ---
+  if (bridge && typeof bridge.clipboardWriteText === 'function') {
+    if (typeof window.ClipboardItem !== 'function') {
+      window.ClipboardItem = function(items) {
+        this._items = items || {};
+        this.types = Object.keys(this._items);
+      };
+      window.ClipboardItem.prototype.getType = function(type) {
+        var val = this._items[type];
+        if (!val) return Promise.reject(new DOMException('Type not found', 'NotFoundError'));
+        return Promise.resolve(val);
+      };
+    }
+
+    function blobToBase64(blob) {
+      return new Promise(function(resolve, reject) {
+        var reader = new FileReader();
+        reader.onload = function() {
+          var res = String(reader.result || '');
+          var comma = res.indexOf(',');
+          resolve(comma >= 0 ? res.slice(comma + 1) : '');
+        };
+        reader.onerror = function() {
+          reject(new Error('Failed to read blob'));
+        };
+        reader.readAsDataURL(blob);
+      });
+    }
+
+    var customClipboard = {
+      writeText: function(text) {
+        return new Promise(function(resolve, reject) {
+          var ok = bridge.clipboardWriteText(String(text == null ? '' : text));
+          if (ok) resolve();
+          else reject(new DOMException('Clipboard write failed', 'NotAllowedError'));
+        });
+      },
+      readText: function() {
+        return new Promise(function(resolve, reject) {
+          if (typeof bridge.clipboardReadText !== 'function') {
+            reject(new DOMException('Clipboard read unsupported', 'NotAllowedError'));
+            return;
+          }
+          var res = bridge.clipboardReadText();
+          if (res === null || res === undefined) {
+            reject(new DOMException('Clipboard read denied', 'NotAllowedError'));
+          } else {
+            resolve(String(res));
+          }
+        });
+      },
+      write: function(clipboardItems) {
+        if (!Array.isArray(clipboardItems) || clipboardItems.length === 0) {
+          return Promise.resolve();
+        }
+        var first = clipboardItems[0];
+        var types = first.types || [];
+        var imageType = types.find(function(t) { return t.indexOf('image/') === 0; });
+        if (imageType && typeof bridge.clipboardWriteImageBase64 === 'function') {
+          return first.getType(imageType).then(function(blob) {
+            return blobToBase64(blob);
+          }).then(function(b64) {
+            var ok = bridge.clipboardWriteImageBase64(b64, imageType);
+            if (!ok) throw new DOMException('Image clipboard write failed', 'NotAllowedError');
+          });
+        }
+        var textType = types.find(function(t) { return t === 'text/plain' || t === 'text/html'; });
+        if (textType) {
+          return first.getType(textType).then(function(data) {
+            if (typeof data === 'string') return data;
+            return data.text ? data.text() : blobToBase64(data).then(atob);
+          }).then(function(str) {
+            return customClipboard.writeText(str);
+          });
+        }
+        return Promise.reject(new DOMException('Unsupported ClipboardItem type', 'DataError'));
+      },
+      read: function() {
+        return new Promise(function(resolve, reject) {
+          if (typeof bridge.clipboardReadItemsJson !== 'function') {
+            reject(new DOMException('Clipboard read unsupported', 'NotAllowedError'));
+            return;
+          }
+          try {
+            var raw = bridge.clipboardReadItemsJson();
+            var parsed = JSON.parse(raw || '[]');
+            if (!parsed.length) {
+              resolve([]);
+              return;
+            }
+            var map = {};
+            for (var i = 0; i < parsed.length; i++) {
+              var entry = parsed[i];
+              if (entry.base64) {
+                var bin = atob(entry.base64);
+                var arr = new Uint8Array(bin.length);
+                for (var j = 0; j < bin.length; j++) arr[j] = bin.charCodeAt(j);
+                map[entry.type] = new Blob([arr], { type: entry.type });
+              } else if (entry.text !== undefined) {
+                map[entry.type] = new Blob([entry.text], { type: entry.type });
+              }
+            }
+            resolve([new window.ClipboardItem(map)]);
+          } catch (e) {
+            reject(new DOMException('Clipboard read error', 'NotAllowedError'));
+          }
+        });
+      }
+    };
+
+    try {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        get: function() { return customClipboard; }
+      });
+    } catch (_) {
+      navigator.clipboard = customClipboard;
+    }
   }
 })();
