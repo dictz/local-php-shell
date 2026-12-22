@@ -14,6 +14,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -468,6 +469,7 @@ class MainActivity : AppCompatActivity() {
         return launchFileChooserWithCameraState(filePathCallback, params, includeCamera = acceptsMedia)
     }
 
+
     private fun queryResolvedEntries(
         template: Intent,
         seenComponents: MutableSet<String>
@@ -747,6 +749,59 @@ class MainActivity : AppCompatActivity() {
                     showExternalLinkConfirmDialog(uri)
                     return true
                 }
+
+                if (!allowExternalLinks) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "External links are disabled in app.ini",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return true
+                }
+
+                if (scheme == "intent") {
+                    runCatching {
+                        val parsed = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME).apply {
+                            addCategory(Intent.CATEGORY_BROWSABLE)
+                            component = null
+                            selector = null
+                        }
+                        try {
+                            startActivity(parsed)
+                        } catch (_: ActivityNotFoundException) {
+                            val fallback = parsed.getStringExtra("browser_fallback_url")
+                            if (!fallback.isNullOrBlank()) {
+                                val fbUri = Uri.parse(fallback)
+                                if (fbUri.scheme == "http" || fbUri.scheme == "https") {
+                                    showExternalLinkConfirmDialog(fbUri)
+                                }
+                            } else {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "No app found to handle intent",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }.onFailure {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Invalid intent URI",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    return true
+                }
+
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, uri))
+                }.onFailure {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "No app found to handle $scheme:",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
                 return true
             }
 
@@ -878,6 +933,7 @@ class MainActivity : AppCompatActivity() {
         return wv
     }
 
+
     private fun destroyWebView() {
         val wv = webView ?: return
         webView = null
@@ -957,6 +1013,12 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Device Access")
             .setMessage("Allow this page to access: ${labels.joinToString(", ")}?")
             .setPositiveButton("Allow") { _, _ ->
+                if (allowedResources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                    runCatching {
+                        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                        audioManager?.mode = AudioManager.MODE_NORMAL
+                    }
+                }
                 request.grant(allowedResources.toTypedArray())
             }
             .setNegativeButton("Deny") { _, _ ->
@@ -1020,8 +1082,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (url.startsWith("data:")) {
+            val fallbackName = run {
+                val dataMime = url.substringAfter("data:", "").substringBefore(',').substringBefore(';').trim()
+                val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(dataMime)
+                if (!ext.isNullOrBlank()) "download.$ext" else "download"
+            }
             val fileName = sanitizeFileName(
-                explicitName?.takeIf { it.isNotBlank() } ?: "download"
+                explicitName?.takeIf { it.isNotBlank() } ?: fallbackName
             )
             confirmDownload(fileName) {
                 ioExecutor.execute { saveDataUrl(url, fileName) }
@@ -1615,6 +1682,14 @@ class MainActivity : AppCompatActivity() {
                   e.preventDefault();
                   var bName = el.getAttribute('download') || 'download';
                   window.__androidDownloadBlob(href, bName);
+                  return;
+                }
+                if (href.indexOf('data:') === 0) {
+                  e.preventDefault();
+                  var dName = el.getAttribute('download') || '';
+                  if (window.AndroidShellBridge && window.AndroidShellBridge.downloadInternalUrl) {
+                    window.AndroidShellBridge.downloadInternalUrl(href, dName);
+                  }
                   return;
                 }
                 if (el.hasAttribute('download')) {
