@@ -7,6 +7,7 @@ import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -73,7 +74,9 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
@@ -448,6 +451,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+
+
     private fun startShellService(rootPath: String, restart: Boolean) {
         val svc = Intent(this, ShellService::class.java).apply {
             action = if (restart) ShellService.ACTION_RESTART else ShellService.ACTION_START
@@ -497,8 +502,6 @@ class MainActivity : AppCompatActivity() {
 
         return launchFileChooserWithCameraState(filePathCallback, params, includeCamera = acceptsMedia)
     }
-
-
 
     private fun queryResolvedEntries(
         template: Intent,
@@ -852,6 +855,7 @@ class MainActivity : AppCompatActivity() {
                 detail: RenderProcessGoneDetail?
             ): Boolean {
                 mainHandler.post {
+                    abortAllChunkedTransfers()
                     val reloadUrl = currentUrl ?: if (currentPort > 0) {
                         "http://127.0.0.1:$currentPort/$currentEntry"
                     } else {
@@ -1691,6 +1695,110 @@ class MainActivity : AppCompatActivity() {
                 val adapter = wv.createPrintDocumentAdapter(jobName)
                 pm.print(jobName, adapter, PrintAttributes.Builder().build())
             }
+        }
+
+        @JavascriptInterface
+        fun clipboardWriteText(text: String): Boolean {
+            return runCatching {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = ClipData.newPlainText("text", text)
+                cm.setPrimaryClip(clip)
+                true
+            }.getOrDefault(false)
+        }
+
+        @JavascriptInterface
+        fun clipboardReadText(): String? {
+            var result: String? = null
+            val latch = CountDownLatch(1)
+            mainHandler.post {
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    val clip = cm.primaryClip
+                    if (clip != null && clip.itemCount > 0) {
+                        result = clip.getItemAt(0).coerceToText(this@MainActivity)?.toString() ?: ""
+                    } else {
+                        result = ""
+                    }
+                } catch (_: Exception) {
+                    result = null
+                } finally {
+                    latch.countDown()
+                }
+            }
+            latch.await(1500, TimeUnit.MILLISECONDS)
+            return result
+        }
+
+        @JavascriptInterface
+        fun clipboardWriteImageBase64(base64Data: String, mimeType: String): Boolean {
+            return runCatching {
+                val cleanMime = mimeType.ifBlank { "image/png" }
+                val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(cleanMime) ?: "png"
+                val clipDir = File(cacheDir, "clipboard_media").apply { mkdirs() }
+                clipDir.listFiles()?.forEach { old ->
+                    if (System.currentTimeMillis() - old.lastModified() > 3600_000L) {
+                        old.delete()
+                    }
+                }
+                val outFile = File(clipDir, "clip_${System.currentTimeMillis()}.$ext")
+                val bytes = Base64.decode(base64Data, Base64.DEFAULT)
+                outFile.writeBytes(bytes)
+
+                val authority = "$packageName.fileprovider"
+                val uri = FileProvider.getUriForFile(this@MainActivity, authority, outFile)
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = ClipData.newUri(contentResolver, "Image", uri)
+                cm.setPrimaryClip(clip)
+                true
+            }.getOrDefault(false)
+        }
+
+        @JavascriptInterface
+        fun clipboardReadItemsJson(): String {
+            var jsonResult = "[]"
+            val latch = CountDownLatch(1)
+            mainHandler.post {
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    val clip = cm.primaryClip
+                    val arr = JSONArray()
+                    if (clip != null && clip.itemCount > 0) {
+                        val item = clip.getItemAt(0)
+                        val desc = clip.description
+                        val uri = item.uri
+                        if (uri != null) {
+                            val mime = contentResolver.getType(uri)
+                                ?: (0 until (desc?.mimeTypeCount ?: 0))
+                                    .mapNotNull { desc?.getMimeType(it) }
+                                    .firstOrNull { it.startsWith("image/") }
+                            if (mime != null && mime.startsWith("image/")) {
+                                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                                if (bytes != null && bytes.size <= 4 * 1024 * 1024) {
+                                    val obj = JSONObject()
+                                    obj.put("type", mime)
+                                    obj.put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                                    arr.put(obj)
+                                }
+                            }
+                        }
+                        val text = item.coerceToText(this@MainActivity)?.toString()
+                        if (!text.isNullOrEmpty()) {
+                            val obj = JSONObject()
+                            obj.put("type", "text/plain")
+                            obj.put("text", text)
+                            arr.put(obj)
+                        }
+                    }
+                    jsonResult = arr.toString()
+                } catch (_: Exception) {
+                    jsonResult = "[]"
+                } finally {
+                    latch.countDown()
+                }
+            }
+            latch.await(2000, TimeUnit.MILLISECONDS)
+            return jsonResult
         }
 
         @JavascriptInterface
