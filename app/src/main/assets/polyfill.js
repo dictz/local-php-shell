@@ -8,19 +8,51 @@
     };
   }
 
+  var pendingBlobs = Object.create(null);
+  var origRevoke = URL.revokeObjectURL;
+
+  URL.revokeObjectURL = function(url) {
+    var key = String(url || '');
+    setTimeout(function() {
+      delete pendingBlobs[key];
+      try { origRevoke.call(URL, key); } catch (_) {}
+    }, 60000);
+  };
+
+  window.__androidCancelBlob = function(blobUrl) {
+    delete pendingBlobs[String(blobUrl || '')];
+  };
+
   window.__androidDownloadBlob = function(blobUrl, suggestedName) {
     if (!window.AndroidShellBridge || !window.AndroidShellBridge.requestBlobDownload) return;
-    window.AndroidShellBridge.requestBlobDownload(String(blobUrl || ''), String(suggestedName || 'download'));
+    var url = String(blobUrl || '');
+    var name = String(suggestedName || 'download');
+
+    fetch(url).then(function(resp) {
+      return resp.blob();
+    }).then(function(blob) {
+      pendingBlobs[url] = blob;
+      window.AndroidShellBridge.requestBlobDownload(url, name);
+    }).catch(function() {
+      window.AndroidShellBridge.requestBlobDownload(url, name);
+    });
   };
 
   window.__androidStreamBlob = function(blobUrl, fileName) {
-    fetch(blobUrl).then(function(resp) {
-      return resp.blob();
-    }).then(function(blob) {
+    var url = String(blobUrl || '');
+    var blobPromise = pendingBlobs[url]
+      ? Promise.resolve(pendingBlobs[url])
+      : fetch(url).then(function(resp) { return resp.blob(); });
+
+    blobPromise.then(function(blob) {
+      delete pendingBlobs[url];
+      if (!window.AndroidShellBridge || !window.AndroidShellBridge.beginChunkedDownload) return;
+
       var mime = blob.type || 'application/octet-stream';
       var transferId = window.AndroidShellBridge.beginChunkedDownload(fileName || 'download', mime);
       if (!transferId) return;
-      var chunkSize = 1024 * 1024;
+
+      var chunkSize = 256 * 1024; // 256 KB (~340 KB в Base64) для безопасной передачи через Binder
       var offset = 0;
 
       function readNext() {
@@ -48,40 +80,61 @@
       }
 
       readNext();
-    }).catch(function() {});
+    }).catch(function() {
+      delete pendingBlobs[url];
+    });
   };
 
-  document.addEventListener('click', function(e) {
-    var el = e.target;
-    while (el && el.tagName !== 'A') el = el.parentElement;
-    if (!el) return;
-    var href = el.getAttribute('href') || el.href || '';
-    if (!href) return;
-    if (href.indexOf('blob:') === 0) {
-      e.preventDefault();
-      var bName = el.getAttribute('download') || 'download';
-      window.__androidDownloadBlob(href, bName);
-      return;
+  function handleAnchorDownload(el, e) {
+    if (!el) return false;
+    var rawHref = (el.getAttribute('href') || el.href || '').trim();
+    if (!rawHref) return false;
+
+    var lowerHref = rawHref.toLowerCase();
+    var fileName = el.getAttribute('download') || '';
+
+    if (lowerHref.indexOf('blob:') === 0 || lowerHref.indexOf('data:') === 0) {
+      if (e) e.preventDefault();
+      window.__androidDownloadBlob(rawHref, fileName || 'download');
+      return true;
     }
-    if (href.indexOf('data:') === 0) {
-      e.preventDefault();
-      var dName = el.getAttribute('download') || '';
-      if (window.AndroidShellBridge && window.AndroidShellBridge.downloadInternalUrl) {
-        window.AndroidShellBridge.downloadInternalUrl(href, dName);
-      }
-      return;
-    }
+
     if (el.hasAttribute('download')) {
       try {
-        var parsed = new URL(href, window.location.href);
-        if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-            (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
-          e.preventDefault();
-          window.AndroidShellBridge.downloadInternalUrl(parsed.href, el.getAttribute('download') || '');
+        var parsed = new URL(rawHref, window.location.href);
+        var isLocal = parsed.hostname === '127.0.0.1' ||
+                      parsed.hostname === 'localhost' ||
+                      parsed.origin === window.location.origin;
+
+        if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLocal) {
+          if (window.AndroidShellBridge && typeof window.AndroidShellBridge.downloadInternalUrl === 'function') {
+            if (e) e.preventDefault();
+            window.AndroidShellBridge.downloadInternalUrl(parsed.href, fileName);
+            return true;
+          }
         }
       } catch (_) {}
     }
+
+    return false;
+  }
+
+  document.addEventListener('click', function(e) {
+    var el = e.target && e.target.closest ? e.target.closest('a') : null;
+    if (el) {
+      handleAnchorDownload(el, e);
+    }
   }, true);
+
+  var origClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function() {
+    if (!document.contains(this)) {
+      if (handleAnchorDownload(this, null)) {
+        return;
+      }
+    }
+    return origClick.apply(this, arguments);
+  };
 
   var utterances = Object.create(null);
   var idCounter = 0;
@@ -104,6 +157,40 @@
     };
   }
 
+  function attachEventTarget(obj) {
+    obj._listeners = Object.create(null);
+    obj.addEventListener = function(type, fn) {
+      if (typeof fn !== 'function') return;
+      var key = String(type || '');
+      if (!this._listeners[key]) this._listeners[key] = [];
+      if (this._listeners[key].indexOf(fn) === -1) {
+        this._listeners[key].push(fn);
+      }
+    };
+    obj.removeEventListener = function(type, fn) {
+      var key = String(type || '');
+      var list = this._listeners[key];
+      if (!list) return;
+      var idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    };
+    obj.dispatchEvent = function(ev) {
+      if (!ev || !ev.type) return true;
+      var direct = this['on' + ev.type];
+      if (typeof direct === 'function') {
+        try { direct.call(this, ev); } catch (_) {}
+      }
+      var list = this._listeners[ev.type];
+      if (list && list.length) {
+        var copy = list.slice();
+        for (var i = 0; i < copy.length; i++) {
+          try { copy[i].call(this, ev); } catch (_) {}
+        }
+      }
+      return true;
+    };
+  }
+
   function Utterance(text) {
     this.text = (text === undefined || text === null) ? '' : String(text);
     this.lang = '';
@@ -118,41 +205,8 @@
     this.onresume = null;
     this.onmark = null;
     this.onboundary = null;
-    this._listeners = Object.create(null);
+    attachEventTarget(this);
   }
-
-  Utterance.prototype.addEventListener = function(type, fn) {
-    if (typeof fn !== 'function') return;
-    var key = String(type || '');
-    if (!this._listeners[key]) this._listeners[key] = [];
-    if (this._listeners[key].indexOf(fn) === -1) {
-      this._listeners[key].push(fn);
-    }
-  };
-
-  Utterance.prototype.removeEventListener = function(type, fn) {
-    var key = String(type || '');
-    var list = this._listeners[key];
-    if (!list) return;
-    var idx = list.indexOf(fn);
-    if (idx >= 0) list.splice(idx, 1);
-  };
-
-  Utterance.prototype.dispatchEvent = function(ev) {
-    if (!ev || !ev.type) return true;
-    var direct = this['on' + ev.type];
-    if (typeof direct === 'function') {
-      try { direct.call(this, ev); } catch (_) {}
-    }
-    var list = this._listeners[ev.type];
-    if (list && list.length) {
-      var copy = list.slice();
-      for (var i = 0; i < copy.length; i++) {
-        try { copy[i].call(this, ev); } catch (_) {}
-      }
-    }
-    return true;
-  };
 
   window.__androidTtsEvent = function(id, type, errCode, elapsedMs) {
     var u = utterances[id];
@@ -163,6 +217,10 @@
     var ev = makeUtteranceEvent(type, u, errCode, elapsedMs);
     u.dispatchEvent(ev);
   };
+
+  function numOrDefault(val, def) {
+    return (typeof val === 'number' && isFinite(val)) ? val : def;
+  }
 
   var synth = {
     onvoiceschanged: null,
@@ -175,6 +233,9 @@
     paused: false,
     getVoices: function() {
       try {
+        if (!window.AndroidShellBridge || typeof window.AndroidShellBridge.ttsGetVoices !== 'function') {
+          return [];
+        }
         var raw = window.AndroidShellBridge.ttsGetVoices();
         return JSON.parse(raw || '[]');
       } catch (_) {
@@ -183,9 +244,11 @@
     },
     speak: function(u) {
       if (!u) return;
+      this.paused = false;
       var id = 'utt_' + (++idCounter);
       utterances[id] = u;
       var text = (u.text === undefined || u.text === null) ? '' : String(u.text);
+
       if (text.length === 0) {
         setTimeout(function() {
           window.__androidTtsEvent(id, 'start', null, 0);
@@ -193,38 +256,55 @@
         }, 0);
         return;
       }
-      var vName = (u.voice && (u.voice.name || u.voice.voiceURI)) ? String(u.voice.name || u.voice.voiceURI) : '';
+
+      if (!window.AndroidShellBridge || typeof window.AndroidShellBridge.ttsSpeak !== 'function') {
+        setTimeout(function() {
+          window.__androidTtsEvent(id, 'error', 'synthesis-unavailable', 0);
+        }, 0);
+        return;
+      }
+
+      var vId = (u.voice && (u.voice.voiceURI || u.voice.name))
+        ? String(u.voice.voiceURI || u.voice.name)
+        : '';
+
       window.AndroidShellBridge.ttsSpeak(
         id,
         text,
         String(u.lang || ''),
-        vName,
-        Number(u.rate || 1),
-        Number(u.pitch || 1),
-        Number(u.volume === undefined ? 1 : u.volume)
+        vId,
+        numOrDefault(u.rate, 1),
+        numOrDefault(u.pitch, 1),
+        numOrDefault(u.volume, 1)
       );
     },
     cancel: function() {
+      this.paused = false;
       var pendingIds = Object.keys(utterances);
       for (var i = 0; i < pendingIds.length; i++) {
         window.__androidTtsEvent(pendingIds[i], 'error', 'interrupted', 0);
       }
-      if (window.AndroidShellBridge && window.AndroidShellBridge.ttsCancel) {
+      if (window.AndroidShellBridge && typeof window.AndroidShellBridge.ttsCancel === 'function') {
         window.AndroidShellBridge.ttsCancel();
       }
     },
     pause: function() {
       this.paused = true;
+      if (window.AndroidShellBridge && typeof window.AndroidShellBridge.ttsPause === 'function') {
+        window.AndroidShellBridge.ttsPause();
+      }
     },
     resume: function() {
       this.paused = false;
+      if (window.AndroidShellBridge && typeof window.AndroidShellBridge.ttsResume === 'function') {
+        window.AndroidShellBridge.ttsResume();
+      }
     }
   };
+  attachEventTarget(synth);
 
   window.__androidTtsVoicesChanged = function() {
-    if (typeof synth.onvoiceschanged === 'function') {
-      try { synth.onvoiceschanged({ type: 'voiceschanged', target: synth }); } catch (_) {}
-    }
+    synth.dispatchEvent({ type: 'voiceschanged', target: synth });
   };
 
   window.SpeechSynthesisUtterance = Utterance;
