@@ -1323,21 +1323,22 @@ class MainActivity : AppCompatActivity() {
 
                     ?>
                     <!doctype html>
-                    <html lang="ru">
+                    <html lang="en">
                     <head>
                       <meta charset="utf-8">
                       <meta name="viewport" content="width=device-width, initial-scale=1">
-                      <title>Проверка PHP</title>
+                      <title>PHP Check</title>
                     </head>
                     <body>
-                      <h1>PHP <?= PHP_VERSION ?> работает</h1>
-                      <p>SQLite3: <?= class_exists('SQLite3') ? 'да' : 'нет' ?>, GD: <?= extension_loaded('gd') ? 'да' : 'нет' ?></p>
-                      <p id="js">JS не выполнился</p>
+                      <h1>PHP <?= PHP_VERSION ?> is working</h1>
+                      <p>SQLite3: <?= class_exists('SQLite3') ? 'yes' : 'no' ?>, GD: <?= extension_loaded('gd') ? 'yes' : 'no' ?></p>
+                      <p id="js">JS did not run</p>
                       <script>
-                        document.getElementById('js').textContent = 'JS работает (ES2024+: ' + (typeof Promise.withResolvers === 'function') + ')';
+                        document.getElementById('js').textContent = 'JS is working (ES2024+: ' + (typeof Promise.withResolvers === 'function') + ')';
                       </script>
                       <hr>
-                      <?php echo implode("<br>", ${'$'}exts) . "<br>" ?>
+                      <?= implode("<br>", ${'$'}exts) ?>
+                      <hr>
                     </body>
                     </html>
                 """.trimIndent() + "\n"
