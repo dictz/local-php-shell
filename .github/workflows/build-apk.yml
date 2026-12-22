@@ -89,10 +89,16 @@ jobs:
           TARGET_NAME="local-php-shell.apk"
           cp "${APK_FILE}" "/tmp/${TARGET_NAME}"
 
+          # Move the tag to the current commit so GitHub regenerates Source code (zip/tar.gz)
+          git tag -f "${TAG}" "${GITHUB_SHA}"
+          git push -f origin "${TAG}"
+
+          NOTES="Automated APK build (run #${{ github.run_number }}, commit ${GITHUB_SHA::7})."
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "/tmp/${TARGET_NAME}" --clobber
+            gh release edit "${TAG}" --notes "${NOTES}"
           else
             gh release create "${TAG}" "/tmp/${TARGET_NAME}" \
               --title "Local PHP Shell APK (Latest)" \
-              --notes "Автоматическая сборка APK (запуск #${{ github.run_number }})."
+              --notes "${NOTES}"
           fi
