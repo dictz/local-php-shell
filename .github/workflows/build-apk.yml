@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   apk:
@@ -75,3 +75,24 @@ jobs:
         with:
           name: local-php-shell-apk
           path: app/build/outputs/apk/**/*.apk
+
+      - name: Publish APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="latest-apk"
+          APK_FILE=$(find app/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          if [ -z "${APK_FILE}" ]; then
+            echo "APK file not found!"
+            exit 1
+          fi
+          TARGET_NAME="local-php-shell.apk"
+          cp "${APK_FILE}" "/tmp/${TARGET_NAME}"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "/tmp/${TARGET_NAME}" --clobber
+          else
+            gh release create "${TAG}" "/tmp/${TARGET_NAME}" \
+              --title "Local PHP Shell APK (Latest)" \
+              --notes "Автоматическая сборка APK (запуск #${{ github.run_number }})."
+          fi
