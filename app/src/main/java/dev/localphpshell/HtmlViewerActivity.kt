@@ -59,7 +59,6 @@ class HtmlViewerActivity : AppCompatActivity() {
             return
         }
 
-        // Открываем поток сразу в onCreate, пока действует временное разрешение Intent
         val stream = openUriStreamSafely(uri)
         if (stream == null) {
             finish()
@@ -177,7 +176,7 @@ class HtmlViewerActivity : AppCompatActivity() {
 
                 if (host == ISOLATED_HTML_HOST) {
                     val path = reqUri.path ?: ""
-                    if (request.isForMainFrame && path == "/document.html") {
+                    if (request.isForMainFrame && (path == "/document.html" || path == "/" || path.isEmpty())) {
                         val stream = preopenedHtmlStream
                         if (stream != null) {
                             preopenedHtmlStream = null
@@ -204,8 +203,9 @@ class HtmlViewerActivity : AppCompatActivity() {
                 val reqUri = request?.url ?: return false
                 val scheme = reqUri.scheme?.lowercase(Locale.ROOT) ?: return false
                 val host = reqUri.host?.lowercase(Locale.ROOT) ?: ""
+                val path = reqUri.path ?: ""
 
-                if (host == ISOLATED_HTML_HOST && (reqUri.path ?: "") == "/document.html") {
+                if (host == ISOLATED_HTML_HOST && (path == "/document.html" || path == "/" || path.isEmpty())) {
                     return false
                 }
                 if (scheme == "about" || scheme == "data" || scheme == "blob") {
