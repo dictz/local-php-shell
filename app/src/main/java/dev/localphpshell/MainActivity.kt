@@ -66,6 +66,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -79,6 +80,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
+
+    companion object {
+        private const val MAX_CLIPBOARD_IMAGE_BYTES = 16L * 1024L * 1024L
+    }
 
     private lateinit var rootContainer: FrameLayout
     private var webView: WebView? = null
@@ -138,12 +143,28 @@ class MainActivity : AppCompatActivity() {
         val legacyFile: File?
     )
 
+    private data class ClipboardWriteTransfer(
+        val file: File,
+        val outputStream: FileOutputStream,
+        val mimeType: String,
+        val expectedBytes: Long,
+        var writtenBytes: Long = 0L
+    )
+
+    private data class ClipboardReadTransfer(
+        val inputStream: InputStream,
+        val mimeType: String,
+        var readBytes: Long = 0L
+    )
+
     private data class ChooserEntry(
         val label: String,
         val intent: Intent
     )
 
     private val chunkedTransfers = ConcurrentHashMap<String, ChunkedTransfer>()
+    private val clipboardWriteTransfers = ConcurrentHashMap<String, ClipboardWriteTransfer>()
+    private val clipboardReadTransfers = ConcurrentHashMap<String, ClipboardReadTransfer>()
 
     private val folderPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -285,6 +306,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -450,8 +472,6 @@ class MainActivity : AppCompatActivity() {
             startShellService(saved, restart = false)
         }
     }
-
-
 
     private fun startShellService(rootPath: String, restart: Boolean) {
         val svc = Intent(this, ShellService::class.java).apply {
@@ -712,6 +732,7 @@ class MainActivity : AppCompatActivity() {
         return out.distinct()
     }
 
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(): WebView {
         webView?.let { return it }
@@ -970,8 +991,6 @@ class MainActivity : AppCompatActivity() {
         return wv
     }
 
-
-
     private fun destroyWebView() {
         val wv = webView ?: return
         webView = null
@@ -1104,6 +1123,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
+
 
     private fun handleDownloadRequest(
         url: String,
@@ -1285,8 +1306,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openDownloadOutput(fileName: String, mimeType: String): ChunkedTransfer? {
-        val safeName = sanitizeFileName(fileName)
         val safeMime = mimeType.ifBlank { "application/octet-stream" }
+        var baseName = sanitizeFileName(fileName)
+        if (!baseName.contains('.')) {
+            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(safeMime)
+            if (!ext.isNullOrBlank()) {
+                baseName = "$baseName.$ext"
+            }
+        }
+        val safeName = baseName
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, safeName)
@@ -1332,6 +1360,17 @@ class MainActivity : AppCompatActivity() {
     private fun abortAllChunkedTransfers() {
         for (key in chunkedTransfers.keys.toList()) {
             chunkedTransfers.remove(key)?.let { abortDownloadOutput(it) }
+        }
+        for (key in clipboardWriteTransfers.keys.toList()) {
+            clipboardWriteTransfers.remove(key)?.let { tr ->
+                runCatching { tr.outputStream.close() }
+                runCatching { tr.file.delete() }
+            }
+        }
+        for (key in clipboardReadTransfers.keys.toList()) {
+            clipboardReadTransfers.remove(key)?.let { tr ->
+                runCatching { tr.inputStream.close() }
+            }
         }
     }
 
@@ -1731,7 +1770,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun clipboardWriteImageBase64(base64Data: String, mimeType: String): Boolean {
+        fun beginClipboardImageWrite(mimeType: String, totalBytes: Long): String {
+            if (totalBytes <= 0L || totalBytes > MAX_CLIPBOARD_IMAGE_BYTES) return ""
             return runCatching {
                 val cleanMime = mimeType.ifBlank { "image/png" }
                 val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(cleanMime) ?: "png"
@@ -1741,31 +1781,78 @@ class MainActivity : AppCompatActivity() {
                         old.delete()
                     }
                 }
-                val outFile = File(clipDir, "clip_${System.currentTimeMillis()}.$ext")
-                val bytes = Base64.decode(base64Data, Base64.DEFAULT)
-                outFile.writeBytes(bytes)
+                val outFile = File(clipDir, "clip_${System.currentTimeMillis()}_${UUID.randomUUID()}.$ext")
+                val id = UUID.randomUUID().toString()
+                clipboardWriteTransfers[id] = ClipboardWriteTransfer(
+                    file = outFile,
+                    outputStream = FileOutputStream(outFile),
+                    mimeType = cleanMime,
+                    expectedBytes = totalBytes
+                )
+                id
+            }.getOrDefault("")
+        }
 
+        @JavascriptInterface
+        fun appendClipboardImageChunk(transferId: String, base64Chunk: String): Boolean {
+            val transfer = clipboardWriteTransfers[transferId] ?: return false
+            return try {
+                val decoded = Base64.decode(base64Chunk, Base64.DEFAULT)
+                transfer.writtenBytes += decoded.size
+                if (transfer.writtenBytes > MAX_CLIPBOARD_IMAGE_BYTES) {
+                    abortClipboardImageWrite(transferId)
+                    return false
+                }
+                transfer.outputStream.write(decoded)
+                true
+            } catch (_: Exception) {
+                abortClipboardImageWrite(transferId)
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun finishClipboardImageWrite(transferId: String): Boolean {
+            val transfer = clipboardWriteTransfers.remove(transferId) ?: return false
+            return try {
+                transfer.outputStream.flush()
+                transfer.outputStream.close()
                 val authority = "$packageName.fileprovider"
-                val uri = FileProvider.getUriForFile(this@MainActivity, authority, outFile)
+                val uri = FileProvider.getUriForFile(this@MainActivity, authority, transfer.file)
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val clip = ClipData.newUri(contentResolver, "Image", uri)
                 cm.setPrimaryClip(clip)
                 true
-            }.getOrDefault(false)
+            } catch (_: Exception) {
+                runCatching { transfer.file.delete() }
+                false
+            }
         }
 
         @JavascriptInterface
-        fun clipboardReadItemsJson(): String {
-            var jsonResult = "[]"
+        fun abortClipboardImageWrite(transferId: String) {
+            clipboardWriteTransfers.remove(transferId)?.let { tr ->
+                runCatching { tr.outputStream.close() }
+                runCatching { tr.file.delete() }
+            }
+        }
+
+        @JavascriptInterface
+        fun beginClipboardRead(): String {
+            var jsonResult = "{}"
             val latch = CountDownLatch(1)
             mainHandler.post {
                 try {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     val clip = cm.primaryClip
-                    val arr = JSONArray()
+                    val obj = JSONObject()
                     if (clip != null && clip.itemCount > 0) {
                         val item = clip.getItemAt(0)
                         val desc = clip.description
+                        val text = item.coerceToText(this@MainActivity)?.toString()
+                        if (!text.isNullOrEmpty()) {
+                            obj.put("text", text)
+                        }
                         val uri = item.uri
                         if (uri != null) {
                             val mime = contentResolver.getType(uri)
@@ -1773,32 +1860,52 @@ class MainActivity : AppCompatActivity() {
                                     .mapNotNull { desc?.getMimeType(it) }
                                     .firstOrNull { it.startsWith("image/") }
                             if (mime != null && mime.startsWith("image/")) {
-                                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                                if (bytes != null && bytes.size <= 4 * 1024 * 1024) {
-                                    val obj = JSONObject()
-                                    obj.put("type", mime)
-                                    obj.put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
-                                    arr.put(obj)
+                                val stream = contentResolver.openInputStream(uri)
+                                if (stream != null) {
+                                    val readId = UUID.randomUUID().toString()
+                                    clipboardReadTransfers[readId] = ClipboardReadTransfer(stream, mime)
+                                    obj.put("imageReadId", readId)
+                                    obj.put("imageType", mime)
                                 }
                             }
                         }
-                        val text = item.coerceToText(this@MainActivity)?.toString()
-                        if (!text.isNullOrEmpty()) {
-                            val obj = JSONObject()
-                            obj.put("type", "text/plain")
-                            obj.put("text", text)
-                            arr.put(obj)
-                        }
                     }
-                    jsonResult = arr.toString()
+                    jsonResult = obj.toString()
                 } catch (_: Exception) {
-                    jsonResult = "[]"
+                    jsonResult = "{}"
                 } finally {
                     latch.countDown()
                 }
             }
             latch.await(2000, TimeUnit.MILLISECONDS)
             return jsonResult
+        }
+
+        @JavascriptInterface
+        fun readClipboardImageChunk(readId: String, maxBytes: Int): String {
+            val transfer = clipboardReadTransfers[readId] ?: return ""
+            val safeChunkSize = maxBytes.coerceIn(4096, 512 * 1024)
+            return try {
+                val buf = ByteArray(safeChunkSize)
+                val n = transfer.inputStream.read(buf)
+                if (n <= 0) return ""
+                transfer.readBytes += n
+                if (transfer.readBytes > MAX_CLIPBOARD_IMAGE_BYTES) {
+                    finishClipboardRead(readId)
+                    return ""
+                }
+                Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
+            } catch (_: Exception) {
+                finishClipboardRead(readId)
+                ""
+            }
+        }
+
+        @JavascriptInterface
+        fun finishClipboardRead(readId: String) {
+            clipboardReadTransfers.remove(readId)?.let { tr ->
+                runCatching { tr.inputStream.close() }
+            }
         }
 
         @JavascriptInterface
