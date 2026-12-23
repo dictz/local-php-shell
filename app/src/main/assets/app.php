@@ -50,6 +50,57 @@ if (isset($_GET['action'])) {
         ], JSON_UNESCAPED_UNICODE);
         exit;
     }
+
+    // 4. Read-only first 128 bytes preview for .lps file
+    if ($act === 'inspect_lps' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+        header('Content-Type: application/json; charset=utf-8');
+        $path = $_POST['path'] ?? '';
+        if ($path === '' || !is_file($path) || !is_readable($path)) {
+            echo json_encode(['ok' => false, 'error' => 'File not found or not readable'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+        $fp = @fopen($path, 'rb');
+        if ($fp === false) {
+            echo json_encode(['ok' => false, 'error' => 'Failed to open file in read-only mode'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+        $head = fread($fp, 128);
+        fclose($fp);
+
+        if ($head === false) {
+            $head = '';
+        }
+
+        $len = strlen($head);
+        $hexLines = [];
+        for ($offset = 0; $offset < $len; $offset += 16) {
+            $slice = substr($head, $offset, 16);
+            $hexParts = [];
+            $asciiPart = '';
+            $sliceLen = strlen($slice);
+            for ($j = 0; $j < $sliceLen; $j++) {
+                $byte = ord($slice[$j]);
+                $hexParts[] = sprintf('%02X', $byte);
+                $asciiPart .= ($byte >= 32 && $byte <= 126) ? $slice[$j] : '.';
+            }
+            $hexCol = str_pad(implode(' ', $hexParts), 47, ' ');
+            $hexLines[] = sprintf('%04X: %s  | %s', $offset, $hexCol, $asciiPart);
+        }
+
+        // Clean UTF-8 string preview (control chars replaced with dots)
+        $cleanStr = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '.', $head);
+        if (function_exists('mb_check_encoding') && !mb_check_encoding($cleanStr, 'UTF-8')) {
+            $cleanStr = preg_replace('/[^\x20-\x7E\r\n\t]/', '.', $head);
+        }
+
+        echo json_encode([
+            'ok'     => true,
+            'read'   => $len,
+            'hex'    => implode("\n", $hexLines),
+            'string' => $cleanStr
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
 }
 ?>
 <!DOCTYPE html>
@@ -193,7 +244,7 @@ if (isset($_GET['action'])) {
   <div class="row">
     <button onclick="log('lps-log', 'Waiting for LPS events...')" class="sec">Clear Log</button>
   </div>
-  <div id="lps-log" class="log">Waiting for "LPS" text selection (lps_menu = true) or "Open with" .lps file (lps_open = true)...</div>
+  <div id="lps-log" class="log">Waiting for "LPS" text selection (lps_menu = true) or "Open with" .lps file...</div>
 </div>
 
 <script>
@@ -209,10 +260,34 @@ fetch('?action=ping')
   .then(r => r.json())
   .then(d => {
     log('php-info',
-      `PHP: \${d.php_version} (\({d.os}) \vert{} Memory:\){d.memory}\n` +
-      `Limits: upload=\({d.upload_max}, post=\){d.post_max}\n` +
-      `Extensions: SQLite=\({d.sqlite?'OK':'NO'} \vert{} cURL=\){d.curl?'OK':'NO'} | GD=\({d.gd?'OK':'NO'} \vert{} mbstring=\){d.mbstring?'OK':'NO'}\n` +
-      `Directory Writable: \({d.fs_write ? 'YES' : 'NO'}\n` + `Origin: \){location.origin} (SecureContext: \({window.isSecureContext})` ); }) .catch(e => log('php-info', 'PHP Fetch Error: ' + e));  // 2. Upload files to server async function uploadFiles() { const input = document.getElementById('fileInput'); if (!input.files.length) return log('file-log', 'Select 1+ files first!'); const fd = new FormData(); for (const f of input.files) fd.append('files[]', f); log('file-log', 'Uploading...'); try { const res = await fetch('?action=upload', { method: 'POST', body: fd }); const data = await res.json(); log('file-log', 'PHP Response:\n' + JSON.stringify(data, null, 2)); } catch (e) { log('file-log', 'Upload Error: ' + e); } }  function logCapture(input) { const f = input.files && input.files[0]; log('file-log', f ? `Captured: \){f.name} (f.size bytes, {f.type || 'unknown'})` : 'Capture cancelled');
+      'PHP: ' + d.php_version + ' (' + d.os + ') | Memory: ' + d.memory + '\n' +
+      'Limits: upload=' + d.upload_max + ', post=' + d.post_max + '\n' +
+      'Extensions: SQLite=' + (d.sqlite ? 'OK' : 'NO') + ' | cURL=' + (d.curl ? 'OK' : 'NO') + ' | GD=' + (d.gd ? 'OK' : 'NO') + ' | mbstring=' + (d.mbstring ? 'OK' : 'NO') + '\n' +
+      'Directory Writable: ' + (d.fs_write ? 'YES' : 'NO') + '\n' +
+      'Origin: ' + location.origin + ' (SecureContext: ' + window.isSecureContext + ')'
+    );
+  })
+  .catch(e => log('php-info', 'PHP Fetch Error: ' + e));
+
+// 2. Upload files to server
+async function uploadFiles() {
+  const input = document.getElementById('fileInput');
+  if (!input.files.length) return log('file-log', 'Select 1+ files first!');
+  const fd = new FormData();
+  for (const f of input.files) fd.append('files[]', f);
+  log('file-log', 'Uploading...');
+  try {
+    const res = await fetch('?action=upload', { method: 'POST', body: fd });
+    const data = await res.json();
+    log('file-log', 'PHP Response:\n' + JSON.stringify(data, null, 2));
+  } catch (e) {
+    log('file-log', 'Upload Error: ' + e);
+  }
+}
+
+function logCapture(input) {
+  const f = input.files && input.files[0];
+  log('file-log', f ? ('Captured: ' + f.name + ' (' + f.size + ' bytes, ' + (f.type || 'unknown') + ')') : 'Capture cancelled');
 }
 
 // Download via JS Blob (attached to DOM)
@@ -244,7 +319,7 @@ function downloadBlobNoExt() {
 
 // Download via Detached 2MB Blob + Immediate Revoke (tests polyfill prototype hook & chunking)
 function downloadDetachedLargeBlob() {
-  const size = 2 * 1024 * 1024; // 2 MB (8 chunks x 256 KB)
+  const size = 2 * 1024 * 1024;
   const buf = new Uint8Array(size);
   for (let i = 0; i < size; i += 4096) buf[i] = i & 0xff;
   const blob = new Blob([buf], { type: 'application/octet-stream' });
@@ -253,7 +328,6 @@ function downloadDetachedLargeBlob() {
   const a = document.createElement('a');
   a.href = url;
   a.download = 'тест_большой_файл_2MB.bin';
-  // Deliberately NOT appended to document.body + revoked immediately
   a.click();
   URL.revokeObjectURL(url);
 
@@ -274,15 +348,52 @@ function downloadDataUrl() {
 // Batch Download (4 Blobs + 1 DataURL within 200ms debounce window)
 function downloadBatchMixed() {
   for (let i = 1; i <= 4; i++) {
-    const content = `Batch file #\({i}\nGenerated at:\){new Date().toISOString()}`;
+    const content = 'Batch file #' + i + '\nGenerated at: ' + new Date().toISOString();
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `batch_item_\({i}.txt`; a.click(); URL.revokeObjectURL(url); }  const jsonText = JSON.stringify({ batch: true, count: 5, ts: Date.now() }, null, 2); const aJson = document.createElement('a'); aJson.href = 'data:application/json;charset=utf-8,' + encodeURIComponent(jsonText); aJson.download = 'batch_summary.json'; aJson.click();  log('file-log', 'Triggered batch download of 5 files (4 Blobs + 1 DataURL)'); }  // 3. Camera & Microphone + Audio Level Meter async function testMedia(constraints) { stopMedia(); if (!navigator.mediaDevices \vert{}\vert{} !navigator.mediaDevices.getUserMedia) { return log('media-log', 'Error: mediaDevices unavailable (SecureContext=' + window.isSecureContext + ')'); } try { const devsBefore = await navigator.mediaDevices.enumerateDevices(); const listStr = devsBefore.map(d => `\){d.kind}: \({d.label \vert{}\vert{} '(unnamed)'}`).join('\n'); log('media-log', 'Requesting access...\nDetected devices:\n' + (listStr \vert{}\vert{} 'none'));  activeStream = await navigator.mediaDevices.getUserMedia(constraints);  if (constraints.video) { const vid = document.getElementById('vid'); vid.srcObject = activeStream; vid.style.display = 'block'; }  if (constraints.audio) { startAudioMeter(activeStream); }  const tracks = activeStream.getTracks().map(t => `\){t.kind} [\({t.label}] (\){t.readyState})`).join(', ');
-    log('media-log', `Success! Active tracks:\n\${tracks}`);
+    a.download = 'batch_item_' + i + '.txt';
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  const jsonText = JSON.stringify({ batch: true, count: 5, ts: Date.now() }, null, 2);
+  const aJson = document.createElement('a');
+  aJson.href = 'data:application/json;charset=utf-8,' + encodeURIComponent(jsonText);
+  aJson.download = 'batch_summary.json';
+  aJson.click();
+
+  log('file-log', 'Triggered batch download of 5 files (4 Blobs + 1 DataURL)');
+}
+
+// 3. Camera & Microphone + Audio Level Meter
+async function testMedia(constraints) {
+  stopMedia();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return log('media-log', 'Error: mediaDevices unavailable (SecureContext=' + window.isSecureContext + ')');
+  }
+  try {
+    const devsBefore = await navigator.mediaDevices.enumerateDevices();
+    const listStr = devsBefore.map(d => d.kind + ': ' + (d.label || '(unnamed)')).join('\n');
+    log('media-log', 'Requesting access...\nDetected devices:\n' + (listStr || 'none'));
+
+    activeStream = await navigator.mediaDevices.getUserMedia(constraints);
+
+    if (constraints.video) {
+      const vid = document.getElementById('vid');
+      vid.srcObject = activeStream;
+      vid.style.display = 'block';
+    }
+
+    if (constraints.audio) {
+      startAudioMeter(activeStream);
+    }
+
+    const tracks = activeStream.getTracks().map(t => t.kind + ' [' + t.label + '] (' + t.readyState + ')').join(', ');
+    log('media-log', 'Success! Active tracks:\n' + tracks);
   } catch (e) {
-    log('media-log', `Media Error: \({e.name}\nMessage:\){e.message}`);
+    log('media-log', 'Media Error: ' + e.name + '\nMessage: ' + e.message);
   }
 }
 
@@ -336,7 +447,7 @@ function populateVoices() {
   voices.forEach((v, idx) => {
     const opt = document.createElement('option');
     opt.value = idx;
-    opt.textContent = `\({v.name} [\){v.lang}]`;
+    opt.textContent = v.name + ' [' + v.lang + ']';
     sel.appendChild(opt);
   });
 }
@@ -349,7 +460,7 @@ if ('speechSynthesis' in window) {
 function testTTS(isLong) {
   if (!('speechSynthesis' in window)) return log('media-log', 'speechSynthesis is not supported');
   const baseText = 'Testing text to speech inside Android WebView with English voice names and chunked playback. ';
-  const text = isLong ? baseText.repeat(60) : baseText; // ~5160 chars for long test
+  const text = isLong ? baseText.repeat(60) : baseText;
   const u = new SpeechSynthesisUtterance(text);
 
   const voices = speechSynthesis.getVoices();
@@ -361,11 +472,11 @@ function testTTS(isLong) {
     u.lang = 'en-US';
   }
 
-  u.onstart = () => log('media-log', `TTS started (\({text.length} chars) \vert{} voice:\){u.voice ? u.voice.name : 'default'}`);
+  u.onstart = () => log('media-log', 'TTS started (' + text.length + ' chars) | voice: ' + (u.voice ? u.voice.name : 'default'));
   u.onpause = () => log('media-log', 'TTS paused');
   u.onresume = () => log('media-log', 'TTS resumed');
-  u.onend = (e) => log('media-log', `TTS finished in \${e.elapsedTime.toFixed(2)}s`);
-  u.onerror = (e) => log('media-log', `TTS error: \${e.error}`);
+  u.onend = (e) => log('media-log', 'TTS finished in ' + e.elapsedTime.toFixed(2) + 's');
+  u.onerror = (e) => log('media-log', 'TTS error: ' + e.error);
 
   speechSynthesis.speak(u);
 }
@@ -385,7 +496,7 @@ async function testClipboardWriteText() {
   const sample = 'Clipboard test ' + new Date().toLocaleTimeString();
   try {
     await navigator.clipboard.writeText(sample);
-    log('sys-log', `Copied text: "\${sample}"`);
+    log('sys-log', 'Copied text: "' + sample + '"');
   } catch (e) {
     log('sys-log', 'Clipboard writeText error: ' + e.message);
   }
@@ -397,7 +508,7 @@ async function testClipboardWriteUtf8Item() {
   try {
     const blob = new Blob([sample], { type: 'text/plain' });
     await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]);
-    log('sys-log', `Copied UTF-8 ClipboardItem: "\${sample}"`);
+    log('sys-log', 'Copied UTF-8 ClipboardItem: "' + sample + '"');
   } catch (e) {
     log('sys-log', 'Clipboard write UTF-8 item error: ' + e.message);
   }
@@ -407,7 +518,7 @@ async function testClipboardReadText() {
   hideClipPreview();
   try {
     const text = await navigator.clipboard.readText();
-    log('sys-log', text ? `Read text (\({text.length} chars):\n\){text}` : 'Clipboard text is empty');
+    log('sys-log', text ? ('Read text (' + text.length + ' chars):\n' + text) : 'Clipboard text is empty');
   } catch (e) {
     log('sys-log', 'Clipboard readText error: ' + e.message);
   }
@@ -429,7 +540,7 @@ async function testClipboardWriteImage() {
     const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
     const item = new ClipboardItem({ 'image/png': blob });
     await navigator.clipboard.write([item]);
-    log('sys-log', `Copied PNG image (\${blob.size} bytes) to clipboard`);
+    log('sys-log', 'Copied PNG image (' + blob.size + ' bytes) to clipboard');
   } catch (e) {
     log('sys-log', 'Clipboard write PNG error: ' + e.message);
   }
@@ -465,7 +576,7 @@ async function testClipboardWriteLargeImage() {
     const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
     const ms = Math.round(performance.now() - t0);
-    log('sys-log', `Copied Big PNG ((blob.size / 1024 / 1024).toFixed(2) MB) via chunks in {ms} ms`);
+    log('sys-log', 'Copied Big PNG (' + (blob.size / 1024 / 1024).toFixed(2) + ' MB) via chunks in ' + ms + ' ms');
   } catch (e) {
     log('sys-log', 'Clipboard write Big PNG error: ' + e.message);
   }
@@ -478,7 +589,7 @@ async function testClipboardOversizedImage() {
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': fakeOversized })]);
     log('sys-log', 'UNEXPECTED: 17MB image was accepted');
   } catch (e) {
-    log('sys-log', `Expected rejection for 17MB image: e.name - {e.message}`);
+    log('sys-log', 'Expected rejection for 17MB image: ' + e.name + ' - ' + e.message);
   }
 }
 
@@ -501,13 +612,13 @@ async function testClipboardReadItems() {
       const img = document.getElementById('clipPreview');
       img.src = lastClipPreviewUrl;
       img.style.display = 'block';
-      log('sys-log', `Read clipboard image via chunks: \${imgType} ((blob.size / 1024).toFixed(1) KB) in {ms} ms`);
+      log('sys-log', 'Read clipboard image via chunks: ' + imgType + ' (' + (blob.size / 1024).toFixed(1) + ' KB) in ' + ms + ' ms');
       return;
     }
     if (types.includes('text/plain')) {
       const blob = await item.getType('text/plain');
       const text = await blob.text();
-      log('sys-log', `Read clipboard item [text/plain]:\n\${text}`);
+      log('sys-log', 'Read clipboard item [text/plain]:\n' + text);
       return;
     }
     log('sys-log', 'Read clipboard types: ' + types.join(', '));
@@ -557,11 +668,38 @@ function clearStorage() {
 // 6. System Integration: LPS Text Selection & Open .lps File
 window.addEventListener('lpsProcessText', (event) => {
   const received = event.text || '';
-  log('lps-log', `Received via LPS (\${received.length} chars) at \({new Date().toLocaleTimeString()}:\n\){received}`);
+  log('lps-log', 'Received via LPS (' + received.length + ' chars) at ' + new Date().toLocaleTimeString() + ':\n' + received);
 });
 
-window.addEventListener('lpsOpenFile', (event) => {
-  log('lps-log', `Opened .lps file at \${new Date().toLocaleTimeString()}:\nName: \({event.name}\nPath:\){event.path}`);
+window.addEventListener('lpsOpenFile', async (event) => {
+  const header =
+    'Opened .lps file at ' + new Date().toLocaleTimeString() + ':\n' +
+    'Name: ' + event.name + '\n' +
+    'Size: ' + event.size + ' bytes\n' +
+    'Path: ' + event.path + '\n\nReading first 128 bytes...';
+  log('lps-log', header);
+
+  try {
+    const body = new URLSearchParams({ path: event.path });
+    const res = await fetch('?action=inspect_lps', { method: 'POST', body });
+    const info = await res.json();
+    if (!info.ok) {
+      log('lps-log', header.replace('Reading first 128 bytes...', 'Error: ' + info.error));
+      return;
+    }
+    log('lps-log',
+      'Opened .lps file at ' + new Date().toLocaleTimeString() + ':\n' +
+      'Name: ' + event.name + '\n' +
+      'Size: ' + event.size + ' bytes\n' +
+      'Path: ' + event.path + '\n\n' +
+      '--- First ' + info.read + ' bytes (HEX | ASCII) ---\n' +
+      info.hex + '\n\n' +
+      '--- String preview ---\n' +
+      info.string
+    );
+  } catch (e) {
+    log('lps-log', header.replace('Reading first 128 bytes...', 'Fetch error: ' + e.message));
+  }
 });
 </script>
 </body>
