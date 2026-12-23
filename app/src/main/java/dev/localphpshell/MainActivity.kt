@@ -14,6 +14,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.AudioManager
 import android.net.Uri
@@ -75,14 +76,15 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val MAX_CLIPBOARD_IMAGE_BYTES = 16L * 1024L * 1024L
+        private const val DOWNLOAD_BATCH_WINDOW_MS = 200L
+        private const val STALE_CACHE_AGE_MS = 3600_000L
     }
 
     private lateinit var rootContainer: FrameLayout
@@ -140,7 +142,8 @@ class MainActivity : AppCompatActivity() {
         val mimeType: String,
         val outputStream: OutputStream,
         val mediaUri: Uri?,
-        val legacyFile: File?
+        val legacyFile: File?,
+        val batchId: String? = null
     )
 
     private data class ClipboardWriteTransfer(
@@ -161,6 +164,35 @@ class MainActivity : AppCompatActivity() {
         val label: String,
         val intent: Intent
     )
+
+    private enum class DownloadKind {
+        BLOB,
+        DATA,
+        HTTP
+    }
+
+    private data class PendingDownloadItem(
+        val kind: DownloadKind,
+        val url: String,
+        val displayName: String,
+        val userAgent: String? = null,
+        val contentDisposition: String? = null,
+        val mimeType: String? = null,
+        val explicitName: String? = null
+    )
+
+    private class ActiveDownloadBatch(
+        val id: String,
+        val totalCount: Int,
+        val blobQueue: ArrayDeque<PendingDownloadItem> = ArrayDeque(),
+        val completedCount: AtomicInteger = AtomicInteger(0),
+        val failedCount: AtomicInteger = AtomicInteger(0),
+        @Volatile var lastSavedName: String = ""
+    )
+
+    private val pendingDownloadBuffer = mutableListOf<PendingDownloadItem>()
+    private val activeDownloadBatches = ConcurrentHashMap<String, ActiveDownloadBatch>()
+    private val flushDownloadBatchRunnable = Runnable { showBatchedDownloadDialog() }
 
     private val chunkedTransfers = ConcurrentHashMap<String, ChunkedTransfer>()
     private val clipboardWriteTransfers = ConcurrentHashMap<String, ClipboardWriteTransfer>()
@@ -307,7 +339,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -333,6 +364,7 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
+        cleanupStaleCacheFilesAsync()
         ensureWebView()
         initTts()
         registerShellReceiver()
@@ -385,6 +417,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(shellReceiver) }
+        mainHandler.removeCallbacks(flushDownloadBatchRunnable)
+        pendingDownloadBuffer.clear()
+        activeDownloadBatches.clear()
         abortAllChunkedTransfers()
         ttsPaused = false
         ttsQueue.clear()
@@ -397,6 +432,22 @@ class MainActivity : AppCompatActivity() {
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
+
+    private fun cleanupStaleCacheFilesAsync() {
+        ioExecutor.execute {
+            val now = System.currentTimeMillis()
+            for (subDirName in listOf("camera_captures", "clipboard_media")) {
+                val dir = File(cacheDir, subDirName)
+                if (!dir.isDirectory) continue
+                dir.listFiles()?.forEach { file ->
+                    if (file.isFile && now - file.lastModified() > STALE_CACHE_AGE_MS) {
+                        runCatching { file.delete() }
+                    }
+                }
+            }
+        }
+    }
+
 
     private fun shouldPickFolder(intent: Intent?): Boolean {
         if (intent == null) return false
@@ -732,7 +783,6 @@ class MainActivity : AppCompatActivity() {
         return out.distinct()
     }
 
-
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(): WebView {
         webView?.let { return it }
@@ -779,6 +829,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         wv.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                activeDownloadBatches.clear()
+                abortAllChunkedTransfers()
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -876,6 +932,7 @@ class MainActivity : AppCompatActivity() {
                 detail: RenderProcessGoneDetail?
             ): Boolean {
                 mainHandler.post {
+                    activeDownloadBatches.clear()
                     abortAllChunkedTransfers()
                     val reloadUrl = currentUrl ?: if (currentPort > 0) {
                         "http://127.0.0.1:$currentPort/$currentEntry"
@@ -1125,7 +1182,6 @@ class MainActivity : AppCompatActivity() {
     }
 
 
-
     private fun handleDownloadRequest(
         url: String,
         userAgent: String?,
@@ -1149,9 +1205,13 @@ class MainActivity : AppCompatActivity() {
             val fileName = sanitizeFileName(
                 explicitName?.takeIf { it.isNotBlank() } ?: fallbackName
             )
-            confirmDownload(fileName) {
-                ioExecutor.execute { saveDataUrl(url, fileName) }
-            }
+            enqueueDownloadItem(
+                PendingDownloadItem(
+                    kind = DownloadKind.DATA,
+                    url = url,
+                    displayName = fileName
+                )
+            )
             return
         }
 
@@ -1161,36 +1221,167 @@ class MainActivity : AppCompatActivity() {
             mimeType = mimetype,
             explicitName = explicitName
         )
-        confirmDownload(initialName) {
-            ioExecutor.execute {
-                downloadHttpToDownloads(
-                    url = url,
-                    userAgent = userAgent,
-                    contentDisposition = contentDisposition,
-                    mimeType = mimetype,
-                    explicitName = explicitName
-                )
-            }
+        enqueueDownloadItem(
+            PendingDownloadItem(
+                kind = DownloadKind.HTTP,
+                url = url,
+                displayName = initialName,
+                userAgent = userAgent,
+                contentDisposition = contentDisposition,
+                mimeType = mimetype,
+                explicitName = explicitName
+            )
+        )
+    }
+
+    private fun enqueueDownloadItem(item: PendingDownloadItem) {
+        mainHandler.post {
+            pendingDownloadBuffer.add(item)
+            mainHandler.removeCallbacks(flushDownloadBatchRunnable)
+            mainHandler.postDelayed(flushDownloadBatchRunnable, DOWNLOAD_BATCH_WINDOW_MS)
         }
     }
 
-    private fun confirmDownload(
-        fileName: String,
-        onCancelled: (() -> Unit)? = null,
-        onConfirmed: () -> Unit
-    ) {
+    private fun cancelPendingDownloadItems(items: List<PendingDownloadItem>) {
+        val blobUrls = items.filter { it.kind == DownloadKind.BLOB }.map { it.url }
+        if (blobUrls.isEmpty()) return
+        val jsonArray = JSONArray(blobUrls).toString()
         mainHandler.post {
-            if (isFinishing || isDestroyed) {
-                onCancelled?.invoke()
+            webView?.evaluateJavascript(
+                "window.__androidCancelBlobs && window.__androidCancelBlobs($jsonArray);",
+                null
+            )
+        }
+    }
+
+    private fun showBatchedDownloadDialog() {
+        if (pendingDownloadBuffer.isEmpty()) return
+        val items = pendingDownloadBuffer.toList()
+        pendingDownloadBuffer.clear()
+
+        if (isFinishing || isDestroyed) {
+            cancelPendingDownloadItems(items)
+            return
+        }
+
+        val isSingle = items.size == 1
+        val title = if (isSingle) "Download File" else "Download ${items.size} Files"
+        val message = if (isSingle) {
+            "Save \"${items.first().displayName}\" to Downloads?"
+        } else {
+            val previewLimit = 5
+            val previewLines = items.take(previewLimit).joinToString("\n") { "• ${it.displayName}" }
+            val extra = items.size - previewLimit
+            if (extra > 0) {
+                "Save ${items.size} files to Downloads?\n\n$previewLines\n...and $extra more"
+            } else {
+                "Save ${items.size} files to Downloads?\n\n$previewLines"
+            }
+        }
+        val positiveLabel = if (isSingle) "Download" else "Download All"
+
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton(positiveLabel) { _, _ ->
+                startDownloadBatch(items)
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                cancelPendingDownloadItems(items)
+            }
+            .setOnCancelListener {
+                cancelPendingDownloadItems(items)
+            }
+            .show()
+    }
+
+    private fun startDownloadBatch(items: List<PendingDownloadItem>) {
+        val batchId = UUID.randomUUID().toString()
+        val batch = ActiveDownloadBatch(id = batchId, totalCount = items.size)
+        for (item in items) {
+            if (item.kind == DownloadKind.BLOB) {
+                batch.blobQueue.addLast(item)
+            }
+        }
+        activeDownloadBatches[batchId] = batch
+
+        for (item in items) {
+            when (item.kind) {
+                DownloadKind.DATA -> {
+                    ioExecutor.execute {
+                        saveDataUrl(item.url, item.displayName, batch)
+                    }
+                }
+                DownloadKind.HTTP -> {
+                    ioExecutor.execute {
+                        downloadHttpToDownloads(
+                            url = item.url,
+                            userAgent = item.userAgent,
+                            contentDisposition = item.contentDisposition,
+                            mimeType = item.mimeType,
+                            explicitName = item.explicitName,
+                            batch = batch
+                        )
+                    }
+                }
+                DownloadKind.BLOB -> Unit
+            }
+        }
+
+        pumpNextBlobInBatch(batch)
+    }
+
+    private fun pumpNextBlobInBatch(batch: ActiveDownloadBatch) {
+        val nextBlob = synchronized(batch.blobQueue) {
+            if (batch.blobQueue.isEmpty()) null else batch.blobQueue.removeFirst()
+        } ?: return
+
+        mainHandler.post {
+            val wv = webView
+            if (wv == null || isFinishing || isDestroyed) {
+                onBatchItemFinished(batch, success = false, savedName = null, errorMessage = "WebView unavailable")
                 return@post
             }
-            AlertDialog.Builder(this)
-                .setTitle("Download File")
-                .setMessage("Save \"$fileName\" to Downloads?")
-                .setPositiveButton("Download") { _, _ -> onConfirmed() }
-                .setNegativeButton("Cancel") { _, _ -> onCancelled?.invoke() }
-                .setOnCancelListener { onCancelled?.invoke() }
-                .show()
+            wv.evaluateJavascript(
+                "window.__androidStreamBlob && window.__androidStreamBlob(${JSONObject.quote(nextBlob.url)}, ${JSONObject.quote(nextBlob.displayName)}, ${JSONObject.quote(batch.id)});",
+                null
+            )
+        }
+    }
+
+    private fun onBatchItemFinished(
+        batch: ActiveDownloadBatch,
+        success: Boolean,
+        savedName: String?,
+        errorMessage: String?
+    ) {
+        if (success) {
+            batch.completedCount.incrementAndGet()
+            if (!savedName.isNullOrBlank()) {
+                batch.lastSavedName = savedName
+            }
+        } else {
+            batch.failedCount.incrementAndGet()
+        }
+
+        val done = batch.completedCount.get() + batch.failedCount.get()
+        if (done >= batch.totalCount) {
+            activeDownloadBatches.remove(batch.id)
+            val ok = batch.completedCount.get()
+            val fail = batch.failedCount.get()
+            if (batch.totalCount == 1) {
+                if (ok == 1) {
+                    showToast("Saved to Downloads: ${batch.lastSavedName}")
+                } else {
+                    showToast("Download failed${if (!errorMessage.isNullOrBlank()) ": $errorMessage" else ""}")
+                }
+            } else {
+                if (fail == 0) {
+                    showToast("Saved $ok files to Downloads")
+                } else {
+                    showToast("Saved $ok of ${batch.totalCount} files ($fail failed)")
+                }
+            }
         }
     }
 
@@ -1260,7 +1451,8 @@ class MainActivity : AppCompatActivity() {
         userAgent: String?,
         contentDisposition: String?,
         mimeType: String?,
-        explicitName: String?
+        explicitName: String?,
+        batch: ActiveDownloadBatch
     ) {
         try {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -1281,16 +1473,19 @@ class MainActivity : AppCompatActivity() {
             val fileName = chooseDownloadFileName(url, headerDisp, headerMime, explicitName)
             val bytes = conn.inputStream.use { it.readBytes() }
             conn.disconnect()
-            writeBytesToDownloads(fileName, headerMime ?: "application/octet-stream", bytes)
+            writeBytesToDownloads(fileName, headerMime ?: "application/octet-stream", bytes, batch)
         } catch (e: Exception) {
-            showToast("Download failed: ${e.message}")
+            onBatchItemFinished(batch, success = false, savedName = null, errorMessage = e.message)
         }
     }
 
-    private fun saveDataUrl(dataUrl: String, fileName: String) {
+    private fun saveDataUrl(dataUrl: String, fileName: String, batch: ActiveDownloadBatch) {
         try {
             val comma = dataUrl.indexOf(',')
-            if (comma <= 5) return
+            if (comma <= 5) {
+                onBatchItemFinished(batch, success = false, savedName = null, errorMessage = "Invalid data URL")
+                return
+            }
             val meta = dataUrl.substring(5, comma)
             val payload = dataUrl.substring(comma + 1)
             val mime = meta.substringBefore(';').ifBlank { "application/octet-stream" }
@@ -1299,13 +1494,17 @@ class MainActivity : AppCompatActivity() {
             } else {
                 URLDecoder.decode(payload, "UTF-8").toByteArray(Charsets.UTF_8)
             }
-            writeBytesToDownloads(fileName, mime, bytes)
+            writeBytesToDownloads(fileName, mime, bytes, batch)
         } catch (e: Exception) {
-            showToast("Download failed: ${e.message}")
+            onBatchItemFinished(batch, success = false, savedName = null, errorMessage = e.message)
         }
     }
 
-    private fun openDownloadOutput(fileName: String, mimeType: String): ChunkedTransfer? {
+    private fun openDownloadOutput(
+        fileName: String,
+        mimeType: String,
+        batchId: String? = null
+    ): ChunkedTransfer? {
         val safeMime = mimeType.ifBlank { "application/octet-stream" }
         var baseName = sanitizeFileName(fileName)
         if (!baseName.contains('.')) {
@@ -1328,13 +1527,13 @@ class MainActivity : AppCompatActivity() {
                 contentResolver.delete(uri, null, null)
                 return null
             }
-            ChunkedTransfer(safeName, safeMime, os, uri, null)
+            ChunkedTransfer(safeName, safeMime, os, uri, null, batchId)
         } else {
             @Suppress("DEPRECATION")
             val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             dir.mkdirs()
             val outFile = uniqueFile(dir, safeName)
-            ChunkedTransfer(outFile.name, safeMime, FileOutputStream(outFile), null, outFile)
+            ChunkedTransfer(outFile.name, safeMime, FileOutputStream(outFile), null, outFile, batchId)
         }
     }
 
@@ -1374,18 +1573,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun writeBytesToDownloads(fileName: String, mimeType: String, bytes: ByteArray) {
-        val transfer = openDownloadOutput(fileName, mimeType) ?: run {
-            showToast("Failed to create file in Downloads")
+    private fun writeBytesToDownloads(
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+        batch: ActiveDownloadBatch
+    ) {
+        val transfer = openDownloadOutput(fileName, mimeType, batch.id) ?: run {
+            onBatchItemFinished(batch, success = false, savedName = null, errorMessage = "Failed to create file")
             return
         }
         try {
             transfer.outputStream.write(bytes)
             finalizeDownloadOutput(transfer)
-            showToast("Saved to Downloads: ${transfer.fileName}")
+            onBatchItemFinished(batch, success = true, savedName = transfer.fileName, errorMessage = null)
         } catch (e: Exception) {
             abortDownloadOutput(transfer)
-            showToast("Download failed: ${e.message}")
+            onBatchItemFinished(batch, success = false, savedName = null, errorMessage = e.message)
         }
     }
 
@@ -1650,6 +1854,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun resolveClipboardCallback(reqId: String, ok: Boolean, payload: String?) {
+        val js = "window.__androidClipboardCallback && window.__androidClipboardCallback(" +
+            "${JSONObject.quote(reqId)}, $ok, ${if (payload != null) JSONObject.quote(payload) else "null"});"
+        webView?.evaluateJavascript(js, null)
+    }
+
     inner class ShellJsBridge {
 
         @JavascriptInterface
@@ -1668,29 +1878,24 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun requestBlobDownload(blobUrl: String, suggestedName: String) {
             val clean = sanitizeFileName(suggestedName.ifBlank { "download" })
-            confirmDownload(
-                fileName = clean,
-                onCancelled = {
-                    mainHandler.post {
-                        webView?.evaluateJavascript(
-                            "window.__androidCancelBlob && window.__androidCancelBlob(${JSONObject.quote(blobUrl)});",
-                            null
-                        )
-                    }
-                }
-            ) {
-                mainHandler.post {
-                    webView?.evaluateJavascript(
-                        "window.__androidStreamBlob && window.__androidStreamBlob(${JSONObject.quote(blobUrl)}, ${JSONObject.quote(clean)});",
-                        null
-                    )
-                }
-            }
+            enqueueDownloadItem(
+                PendingDownloadItem(
+                    kind = DownloadKind.BLOB,
+                    url = blobUrl,
+                    displayName = clean
+                )
+            )
         }
 
         @JavascriptInterface
         fun beginChunkedDownload(fileName: String, mimeType: String): String {
-            val transfer = openDownloadOutput(fileName, mimeType) ?: return ""
+            return beginChunkedDownloadBatch(fileName, mimeType, "")
+        }
+
+        @JavascriptInterface
+        fun beginChunkedDownloadBatch(fileName: String, mimeType: String, batchId: String): String {
+            val cleanBatchId = batchId.takeIf { it.isNotBlank() }
+            val transfer = openDownloadOutput(fileName, mimeType, cleanBatchId) ?: return ""
             val id = UUID.randomUUID().toString()
             chunkedTransfers[id] = transfer
             return id
@@ -1711,18 +1916,42 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun finishChunkedDownload(transferId: String) {
             val transfer = chunkedTransfers.remove(transferId) ?: return
+            val batch = transfer.batchId?.let { activeDownloadBatches[it] }
             try {
                 finalizeDownloadOutput(transfer)
-                showToast("Saved to Downloads: ${transfer.fileName}")
+                if (batch != null) {
+                    onBatchItemFinished(batch, success = true, savedName = transfer.fileName, errorMessage = null)
+                    pumpNextBlobInBatch(batch)
+                } else {
+                    showToast("Saved to Downloads: ${transfer.fileName}")
+                }
             } catch (e: Exception) {
                 abortDownloadOutput(transfer)
-                showToast("Download failed: ${e.message}")
+                if (batch != null) {
+                    onBatchItemFinished(batch, success = false, savedName = null, errorMessage = e.message)
+                    pumpNextBlobInBatch(batch)
+                } else {
+                    showToast("Download failed: ${e.message}")
+                }
             }
         }
 
         @JavascriptInterface
         fun abortChunkedDownload(transferId: String) {
-            chunkedTransfers.remove(transferId)?.let { abortDownloadOutput(it) }
+            val transfer = chunkedTransfers.remove(transferId) ?: return
+            abortDownloadOutput(transfer)
+            val batch = transfer.batchId?.let { activeDownloadBatches[it] }
+            if (batch != null) {
+                onBatchItemFinished(batch, success = false, savedName = null, errorMessage = "Transfer aborted")
+                pumpNextBlobInBatch(batch)
+            }
+        }
+
+        @JavascriptInterface
+        fun onBlobStreamFailed(batchId: String) {
+            val batch = batchId.takeIf { it.isNotBlank() }?.let { activeDownloadBatches[it] } ?: return
+            onBatchItemFinished(batch, success = false, savedName = null, errorMessage = "Blob read failed")
+            pumpNextBlobInBatch(batch)
         }
 
         @JavascriptInterface
@@ -1747,26 +1976,21 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun clipboardReadText(): String? {
-            var result: String? = null
-            val latch = CountDownLatch(1)
+        fun clipboardReadTextAsync(reqId: String) {
             mainHandler.post {
                 try {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     val clip = cm.primaryClip
-                    if (clip != null && clip.itemCount > 0) {
-                        result = clip.getItemAt(0).coerceToText(this@MainActivity)?.toString() ?: ""
+                    val text = if (clip != null && clip.itemCount > 0) {
+                        clip.getItemAt(0).coerceToText(this@MainActivity)?.toString() ?: ""
                     } else {
-                        result = ""
+                        ""
                     }
-                } catch (_: Exception) {
-                    result = null
-                } finally {
-                    latch.countDown()
+                    resolveClipboardCallback(reqId, ok = true, payload = text)
+                } catch (e: Exception) {
+                    resolveClipboardCallback(reqId, ok = false, payload = e.message ?: "Clipboard read denied")
                 }
             }
-            latch.await(1500, TimeUnit.MILLISECONDS)
-            return result
         }
 
         @JavascriptInterface
@@ -1777,7 +2001,7 @@ class MainActivity : AppCompatActivity() {
                 val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(cleanMime) ?: "png"
                 val clipDir = File(cacheDir, "clipboard_media").apply { mkdirs() }
                 clipDir.listFiles()?.forEach { old ->
-                    if (System.currentTimeMillis() - old.lastModified() > 3600_000L) {
+                    if (System.currentTimeMillis() - old.lastModified() > STALE_CACHE_AGE_MS) {
                         old.delete()
                     }
                 }
@@ -1838,9 +2062,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun beginClipboardRead(): String {
-            var jsonResult = "{}"
-            val latch = CountDownLatch(1)
+        fun beginClipboardReadAsync(reqId: String) {
             mainHandler.post {
                 try {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -1870,15 +2092,11 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
-                    jsonResult = obj.toString()
-                } catch (_: Exception) {
-                    jsonResult = "{}"
-                } finally {
-                    latch.countDown()
+                    resolveClipboardCallback(reqId, ok = true, payload = obj.toString())
+                } catch (e: Exception) {
+                    resolveClipboardCallback(reqId, ok = false, payload = e.message ?: "Clipboard read error")
                 }
             }
-            latch.await(2000, TimeUnit.MILLISECONDS)
-            return jsonResult
         }
 
         @JavascriptInterface
