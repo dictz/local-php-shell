@@ -15,9 +15,48 @@
   var pendingBlobs = Object.create(null);
   var origRevoke = URL.revokeObjectURL;
 
+  var MIME_TO_EXT = {
+    'text/plain': 'txt',
+    'text/html': 'html',
+    'text/css': 'css',
+    'text/csv': 'csv',
+    'text/javascript': 'js',
+    'application/javascript': 'js',
+    'application/json': 'json',
+    'application/pdf': 'pdf',
+    'application/zip': 'zip',
+    'application/gzip': 'gz',
+    'application/xml': 'xml',
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/webp': 'webp',
+    'image/gif': 'gif',
+    'image/svg+xml': 'svg',
+    'audio/mpeg': 'mp3',
+    'audio/wav': 'wav',
+    'audio/ogg': 'ogg',
+    'video/mp4': 'mp4',
+    'video/webm': 'webm'
+  };
+
+  function ensureExtension(fileName, mimeType) {
+    var name = String(fileName || 'download').trim() || 'download';
+    if (name.indexOf('.') > 0 && name.lastIndexOf('.') < name.length - 1) {
+      return name;
+    }
+    var cleanMime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+    var ext = MIME_TO_EXT[cleanMime];
+    if (!ext && cleanMime.indexOf('/') > 0) {
+      var sub = cleanMime.split('/')[1];
+      if (sub && /^[a-z0-9]{1,6}$/.test(sub)) {
+        ext = sub;
+      }
+    }
+    return ext ? (name + '.' + ext) : name;
+  }
+
   function storePendingBlob(url, blob) {
     pendingBlobs[url] = blob;
-    // Страховочный таймаут (5 минут), если скачивание зависло без вызова cancel/stream
     setTimeout(function() {
       if (pendingBlobs[url] === blob) {
         delete pendingBlobs[url];
@@ -32,12 +71,26 @@
     var payload = dataUrl.slice(comma + 1);
     var mime = meta.split(';')[0] || 'application/octet-stream';
     var isBase64 = /;base64/i.test(meta);
-    var raw = isBase64 ? atob(payload) : decodeURIComponent(payload);
-    var bytes = new Uint8Array(raw.length);
-    for (var i = 0; i < raw.length; i++) {
-      bytes[i] = raw.charCodeAt(i);
+
+    if (isBase64) {
+      var raw = atob(payload);
+      var bytes = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) {
+        bytes[i] = raw.charCodeAt(i);
+      }
+      return new Blob([bytes], { type: mime });
     }
-    return new Blob([bytes], { type: mime });
+
+    var decoded = decodeURIComponent(payload);
+    if (typeof TextEncoder === 'function') {
+      return new Blob([new TextEncoder().encode(decoded)], { type: mime });
+    }
+    var utf8 = unescape(encodeURIComponent(decoded));
+    var fallbackBytes = new Uint8Array(utf8.length);
+    for (var j = 0; j < utf8.length; j++) {
+      fallbackBytes[j] = utf8.charCodeAt(j);
+    }
+    return new Blob([fallbackBytes], { type: mime });
   }
 
   function resolveUrlToBlob(url) {
@@ -54,6 +107,7 @@
       });
     }
     return fetch(url).then(function(resp) {
+      if (!resp.ok) throw new Error('Failed to fetch blob');
       return resp.blob();
     });
   }
@@ -63,7 +117,7 @@
     setTimeout(function() {
       delete pendingBlobs[key];
       try { origRevoke.call(URL, key); } catch (_) {}
-    }, 60000);
+    }, 15000);
   };
 
   window.__androidCancelBlob = function(blobUrl) {
@@ -73,13 +127,14 @@
   window.__androidDownloadBlob = function(blobUrl, suggestedName) {
     if (!bridge || !bridge.requestBlobDownload) return;
     var url = String(blobUrl || '');
-    var name = String(suggestedName || 'download');
+    var rawName = String(suggestedName || 'download');
 
     resolveUrlToBlob(url).then(function(blob) {
       storePendingBlob(url, blob);
-      bridge.requestBlobDownload(url, name);
+      var finalName = ensureExtension(rawName, blob.type);
+      bridge.requestBlobDownload(url, finalName);
     }).catch(function() {
-      bridge.requestBlobDownload(url, name);
+      delete pendingBlobs[url];
     });
   };
 
@@ -90,7 +145,8 @@
       if (!bridge || !bridge.beginChunkedDownload) return;
 
       var mime = blob.type || 'application/octet-stream';
-      var transferId = bridge.beginChunkedDownload(fileName || 'download', mime);
+      var finalName = ensureExtension(fileName || 'download', mime);
+      var transferId = bridge.beginChunkedDownload(finalName, mime);
       if (!transferId) return;
 
       var chunkSize = 256 * 1024;
@@ -169,10 +225,8 @@
 
   var origClick = HTMLAnchorElement.prototype.click;
   HTMLAnchorElement.prototype.click = function() {
-    if (!document.contains(this)) {
-      if (handleAnchorDownload(this, null)) {
-        return;
-      }
+    if (handleAnchorDownload(this, null)) {
+      return;
     }
     return origClick.apply(this, arguments);
   };
@@ -256,6 +310,9 @@
     if (!u) return;
     if (type === 'end' || type === 'error') {
       delete utterances[id];
+      if (Object.keys(utterances).length === 0) {
+        synth.paused = false;
+      }
     }
     var ev = makeUtteranceEvent(type, u, errCode, elapsedMs);
     u.dispatchEvent(ev);
@@ -368,7 +425,7 @@
     window.speechSynthesis = synth;
   }
 
-  // --- 4. Clipboard API (текст + изображения) ---
+  // --- 4. Clipboard API (потоковые запись и чтение изображений + текст) ---
   if (bridge && typeof bridge.clipboardWriteText === 'function') {
     if (typeof window.ClipboardItem !== 'function') {
       window.ClipboardItem = function(items) {
@@ -382,18 +439,86 @@
       };
     }
 
-    function blobToBase64(blob) {
+    var MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024; // 16 МБ
+    var CLIPBOARD_CHUNK_SIZE = 256 * 1024; // 256 КБ
+
+    function base64ToUint8Array(b64) {
+      var bin = atob(b64);
+      var arr = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) {
+        arr[i] = bin.charCodeAt(i);
+      }
+      return arr;
+    }
+
+    function blobToUtf8Text(blob) {
+      if (typeof blob === 'string') return Promise.resolve(blob);
+      if (blob && typeof blob.text === 'function') {
+        return blob.text();
+      }
       return new Promise(function(resolve, reject) {
         var reader = new FileReader();
         reader.onload = function() {
-          var res = String(reader.result || '');
-          var comma = res.indexOf(',');
-          resolve(comma >= 0 ? res.slice(comma + 1) : '');
+          resolve(String(reader.result || ''));
         };
         reader.onerror = function() {
-          reject(new Error('Failed to read blob'));
+          reject(new Error('Failed to read text blob'));
         };
-        reader.readAsDataURL(blob);
+        reader.readAsText(blob, 'UTF-8');
+      });
+    }
+
+    function streamImageBlobToClipboard(blob, mimeType) {
+      return new Promise(function(resolve, reject) {
+        if (!blob || typeof blob.size !== 'number') {
+          reject(new DOMException('Invalid image blob', 'DataError'));
+          return;
+        }
+        if (blob.size <= 0 || blob.size > MAX_CLIPBOARD_IMAGE_BYTES) {
+          reject(new DOMException('Image size exceeds 16 MB limit', 'DataError'));
+          return;
+        }
+        if (typeof bridge.beginClipboardImageWrite !== 'function') {
+          reject(new DOMException('Chunked clipboard write unsupported', 'NotAllowedError'));
+          return;
+        }
+
+        var transferId = bridge.beginClipboardImageWrite(mimeType, blob.size);
+        if (!transferId) {
+          reject(new DOMException('Failed to initialize clipboard image write', 'NotAllowedError'));
+          return;
+        }
+
+        var offset = 0;
+        function sendNextChunk() {
+          if (offset >= blob.size) {
+            var ok = bridge.finishClipboardImageWrite(transferId);
+            if (ok) resolve();
+            else reject(new DOMException('Failed to finalize clipboard image', 'NotAllowedError'));
+            return;
+          }
+          var slice = blob.slice(offset, offset + CLIPBOARD_CHUNK_SIZE);
+          offset += CLIPBOARD_CHUNK_SIZE;
+          var reader = new FileReader();
+          reader.onload = function() {
+            var dataUrl = String(reader.result || '');
+            var comma = dataUrl.indexOf(',');
+            var b64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
+            if (bridge.appendClipboardImageChunk(transferId, b64)) {
+              sendNextChunk();
+            } else {
+              bridge.abortClipboardImageWrite(transferId);
+              reject(new DOMException('Failed to write clipboard chunk', 'NotAllowedError'));
+            }
+          };
+          reader.onerror = function() {
+            bridge.abortClipboardImageWrite(transferId);
+            reject(new DOMException('Failed to read image slice', 'NotAllowedError'));
+          };
+          reader.readAsDataURL(slice);
+        }
+
+        sendNextChunk();
       });
     }
 
@@ -425,52 +550,83 @@
         }
         var first = clipboardItems[0];
         var types = first.types || [];
-        var imageType = types.find(function(t) { return t.indexOf('image/') === 0; });
-        if (imageType && typeof bridge.clipboardWriteImageBase64 === 'function') {
+        var imageType = null;
+        var textType = null;
+
+        for (var i = 0; i < types.length; i++) {
+          var t = String(types[i] || '');
+          if (!imageType && t.indexOf('image/') === 0) {
+            imageType = t;
+          }
+          if (!textType && (t === 'text/plain' || t === 'text/html')) {
+            textType = t;
+          }
+        }
+
+        if (imageType) {
           return first.getType(imageType).then(function(blob) {
-            return blobToBase64(blob);
-          }).then(function(b64) {
-            var ok = bridge.clipboardWriteImageBase64(b64, imageType);
-            if (!ok) throw new DOMException('Image clipboard write failed', 'NotAllowedError');
+            return streamImageBlobToClipboard(blob, imageType);
           });
         }
-        var textType = types.find(function(t) { return t === 'text/plain' || t === 'text/html'; });
+
         if (textType) {
           return first.getType(textType).then(function(data) {
-            if (typeof data === 'string') return data;
-            return data.text ? data.text() : blobToBase64(data).then(atob);
+            return blobToUtf8Text(data);
           }).then(function(str) {
             return customClipboard.writeText(str);
           });
         }
+
         return Promise.reject(new DOMException('Unsupported ClipboardItem type', 'DataError'));
       },
       read: function() {
         return new Promise(function(resolve, reject) {
-          if (typeof bridge.clipboardReadItemsJson !== 'function') {
+          if (typeof bridge.beginClipboardRead !== 'function') {
             reject(new DOMException('Clipboard read unsupported', 'NotAllowedError'));
             return;
           }
           try {
-            var raw = bridge.clipboardReadItemsJson();
-            var parsed = JSON.parse(raw || '[]');
-            if (!parsed.length) {
-              resolve([]);
-              return;
-            }
+            var metaRaw = bridge.beginClipboardRead();
+            var meta = JSON.parse(metaRaw || '{}');
             var map = {};
-            for (var i = 0; i < parsed.length; i++) {
-              var entry = parsed[i];
-              if (entry.base64) {
-                var bin = atob(entry.base64);
-                var arr = new Uint8Array(bin.length);
-                for (var j = 0; j < bin.length; j++) arr[j] = bin.charCodeAt(j);
-                map[entry.type] = new Blob([arr], { type: entry.type });
-              } else if (entry.text !== undefined) {
-                map[entry.type] = new Blob([entry.text], { type: entry.type });
+            var hasAny = false;
+
+            if (typeof meta.text === 'string' && meta.text.length > 0) {
+              map['text/plain'] = new Blob([meta.text], { type: 'text/plain' });
+              hasAny = true;
+            }
+
+            if (meta.imageReadId && meta.imageType) {
+              var readId = meta.imageReadId;
+              var parts = [];
+              var totalBytes = 0;
+              try {
+                while (true) {
+                  var b64Chunk = bridge.readClipboardImageChunk(readId, CLIPBOARD_CHUNK_SIZE);
+                  if (!b64Chunk) break;
+                  var bytes = base64ToUint8Array(b64Chunk);
+                  totalBytes += bytes.length;
+                  if (totalBytes > MAX_CLIPBOARD_IMAGE_BYTES) {
+                    throw new Error('Clipboard image exceeds size limit');
+                  }
+                  parts.push(bytes);
+                }
+              } finally {
+                if (typeof bridge.finishClipboardRead === 'function') {
+                  bridge.finishClipboardRead(readId);
+                }
+              }
+              if (parts.length > 0) {
+                map[meta.imageType] = new Blob(parts, { type: meta.imageType });
+                hasAny = true;
               }
             }
-            resolve([new window.ClipboardItem(map)]);
+
+            if (!hasAny) {
+              resolve([]);
+            } else {
+              resolve([new window.ClipboardItem(map)]);
+            }
           } catch (e) {
             reject(new DOMException('Clipboard read error', 'NotAllowedError'));
           }
