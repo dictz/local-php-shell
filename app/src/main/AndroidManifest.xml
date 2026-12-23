@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://android.com">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -78,7 +78,6 @@
                 android:resource="@xml/shortcuts" />
         </activity>
 
-        <!-- Separate window for isolated viewing of .html / .htm -->
         <activity
             android:name=".HtmlViewerActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
@@ -110,7 +109,6 @@
             </intent-filter>
         </activity>
 
-        <!-- "Open with" menu entry for .lps files (enabled once root folder is selected) -->
         <activity-alias
             android:name=".OpenLpsAlias"
             android:enabled="false"
