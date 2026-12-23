@@ -9,7 +9,9 @@ A local PHP shell for Android that lets you run standalone PHP applications and 
 
 - **Built-in PHP Server**: runs an embedded local PHP server in the background (`ShellService`).
 - **Integrated WebView**: opens the local web application in full-screen mode with support for modern JavaScript, GET parameters, and Web APIs.
-- **Application Configuration (`app.ini`)**: configure the project directory, entry script, port, window title, network access, and logging.
+- **System Text Selection (`LPS`)**: optionally adds an `LPS` action to the Android system text-selection menu to forward selected text directly to your web app via a JavaScript event.
+- **"Open with" File Support (`.html` and `.lps`)**: renders standalone `.html` files in an isolated streaming mode (without PHP execution or external local file links) and optionally forwards `.lps` file paths to your web app via JavaScript.
+- **Application Configuration (`app.ini`)**: configure the project directory, entry script, port, window title, network access, logging, and system integration options.
 - **Flexible PHP Configuration (`php.ini`)**: automatically creates and applies PHP settings (file upload limits, extensions, error handling).
 - **Local Filesystem Integration**: select a root directory for your projects and automatically deploy the starter template (`myapp/app.php`) without overwriting existing files.
 
@@ -41,6 +43,8 @@ port = 8080
 title = MyApp
 allow_external_links = true
 log = false
+lps_menu = false
+lps_open = false
 ```
 
 - **`dir`** — project folder relative to the selected root directory (default: `myapp`).
@@ -50,6 +54,31 @@ log = false
 - **`title`** — application window/notification title.
 - **`allow_external_links`** — allow navigating to external links (`true` / `false`).
 - **`log`** — enable or disable server logging (`true` / `false`).
+- **`lps_menu`** — enable or disable the `LPS` item in the Android system text-selection context menu (`true` / `false`, default: `false`).
+- **`lps_open`** — enable or disable the "Open with" system menu handler for `.lps` files (`true` / `false`, default: `false`).
+
+## System Integration Events
+
+Once a project root folder is selected:
+
+1. **Selected Text (`lpsProcessText`)**: when `lps_menu = true` is set in `app.ini`, selecting text in any Android app shows the **LPS** option. Tapping it opens or brings the shell window to the foreground and dispatches `lpsProcessText` on `window` with the string in `event.text`:
+
+```javascript
+window.addEventListener('lpsProcessText', (event) => {
+  console.log('Selected text:', event.text);
+});
+```
+
+2. **Opening `.html` Files**: `.html` / `.htm` files opened via Android's "Open with" menu are streamed directly into an isolated WebView origin without loading the file into RAM, with PHP execution and linked local resource requests blocked.
+
+3. **Opening `.lps` Files (`lpsOpenFile`)**: when `lps_open = true` is set in `app.ini`, opening an `.lps` file via Android's "Open with" menu dispatches `lpsOpenFile` on `window` with the resolved file path in `event.path` and file name in `event.name` (intended for read-only streaming access):
+
+```javascript
+window.addEventListener('lpsOpenFile', (event) => {
+  console.log('File name:', event.name);
+  console.log('File path:', event.path);
+});
+```
 
 ## Quick Start
 
