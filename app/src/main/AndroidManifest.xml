@@ -84,6 +84,7 @@
             android:documentLaunchMode="always"
             android:enabled="false"
             android:exported="true"
+            android:label="LPS: *.html viewer"
             android:taskAffinity=""
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
@@ -113,6 +114,7 @@
             android:name=".OpenLpsAlias"
             android:enabled="false"
             android:exported="true"
+            android:label="LPS: *.lps viewer"
             android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
