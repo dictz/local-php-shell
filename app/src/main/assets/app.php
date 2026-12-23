@@ -116,6 +116,7 @@ if (isset($_GET['action'])) {
     <button onclick="downloadBlobNoExt()" class="sec">Blob (Auto .json)</button>
     <button onclick="downloadDetachedLargeBlob()">Detached 2MB Blob + Revoke</button>
     <button onclick="downloadDataUrl()" class="sec">JS DataURL (UTF-8)</button>
+    <button onclick="downloadBatchMixed()">Batch Download (5 files)</button>
   </div>
   <div id="file-log" class="log">Waiting for file actions...</div>
 </div>
@@ -283,6 +284,28 @@ function downloadDataUrl() {
   a.download = 'utf8_dataurl_test.txt';
   a.click();
   log('file-log', 'Triggered plain UTF-8 DataURL download (utf8_dataurl_test.txt)');
+}
+
+// Batch Download (4 Blobs + 1 DataURL within 200ms debounce window)
+function downloadBatchMixed() {
+  for (let i = 1; i <= 4; i++) {
+    const content = `Batch file #${i}\nGenerated at: ${new Date().toISOString()}`;
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `batch_item_${i}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  const jsonText = JSON.stringify({ batch: true, count: 5, ts: Date.now() }, null, 2);
+  const aJson = document.createElement('a');
+  aJson.href = 'data:application/json;charset=utf-8,' + encodeURIComponent(jsonText);
+  aJson.download = 'batch_summary.json';
+  aJson.click();
+
+  log('file-log', 'Triggered batch download of 5 files (4 Blobs + 1 DataURL)');
 }
 
 // 3. Camera & Microphone + Audio Level Meter
