@@ -359,15 +359,9 @@ class MainActivity : BaseWebViewActivity() {
 
         val displayName = resolveUriDisplayName(uri)
         val filePath = resolveContentOrFileUriToPath(uri)
-        val isLps = displayName.lowercase(Locale.ROOT).endsWith(".lps") ||
-            (filePath?.lowercase(Locale.ROOT)?.endsWith(".lps") == true)
-
-        if (!isLps) {
-            return
-        }
 
         if (filePath.isNullOrBlank()) {
-            showToast("Unable to resolve local file path for .lps")
+            showToast("Unable to resolve local file path")
             return
         }
 
