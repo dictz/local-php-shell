@@ -10,7 +10,7 @@ A local PHP shell for Android that lets you run standalone PHP applications and 
 - **Built-in PHP Server**: runs an embedded local PHP server in the background (`ShellService`).
 - **Integrated WebView**: opens the local web application in full-screen mode with support for modern JavaScript, GET parameters, and Web APIs.
 - **System Text Selection (`LPS`)**: optionally adds an `LPS` action to the Android system text-selection menu to forward selected text directly to your web app via a JavaScript event.
-- **"Open with" File Support (`.html` and `.lps`)**: once a project root folder is selected, renders standalone `.html` / `.htm` files in a separate isolated window (`HtmlViewerActivity`) without PHP execution or linked local file access, and forwards `.lps` file metadata (`path`, `name`, `size`) to your web app via JavaScript.
+- **"Open with" File Support (`LPS: *.html viewer` and `LPS`)**: once a project root folder is selected, renders standalone `.html` / `.htm` files in a separate isolated window (`HtmlViewerActivity`) without PHP execution or linked local file access, and forwards metadata (`path`, `name`, `size`) of any file opened via the `LPS` option directly to your web app via JavaScript.
 - **Application Configuration (`app.ini`)**: configure the project directory, entry script, port, window title, network access, logging, and text-selection menu integration.
 - **Flexible PHP Configuration (`php.ini`)**: automatically creates and applies PHP settings (file upload limits, extensions, error handling).
 - **Local Filesystem Integration**: select a root directory for your projects and automatically deploy the starter template (`myapp/app.php`) without overwriting existing files.
@@ -67,9 +67,9 @@ window.addEventListener('lpsProcessText', (event) => {
 });
 ```
 
-2. **Opening `.html` Files**: `.html` / `.htm` files opened via Android's "Open with" menu launch in a separate isolated viewer window (`HtmlViewerActivity`) that streams the file directly from disk without loading it into RAM, with PHP execution and linked local resource requests blocked.
+2. **Opening `.html` Files (`LPS: *.html viewer`)**: `.html` / `.htm` files opened via Android's "Open with" menu launch in a separate isolated viewer window (`HtmlViewerActivity`) that streams the file directly from disk without loading it into RAM, with PHP execution and linked local resource requests blocked.
 
-3. **Opening `.lps` Files (`lpsOpenFile`)**: opening an `.lps` file via Android's "Open with" menu brings the shell window to the foreground and dispatches `lpsOpenFile` on `window` with the resolved file path in `event.path`, file name in `event.name`, and file size in bytes in `event.size` (intended for read-only streaming access):
+3. **Opening Any File via `LPS` (`lpsOpenFile`)**: selecting **LPS** in Android's "Open with" menu for any file brings the shell window to the foreground and dispatches `lpsOpenFile` on `window` with the resolved file path in `event.path`, file name in `event.name`, and file size in bytes in `event.size` (intended for read-only streaming access):
 
 ```javascript
 window.addEventListener('lpsOpenFile', (event) => {
