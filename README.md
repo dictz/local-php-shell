@@ -69,7 +69,7 @@ window.addEventListener('lpsProcessText', (event) => {
 
 2. **Opening `.html` Files (`LPS: *.html viewer`)**: `.html` / `.htm` files opened via Android's "Open with" menu launch in a separate isolated viewer window (`HtmlViewerActivity`) that streams the file directly from disk without loading it into RAM, with PHP execution and linked local resource requests blocked.
 
-3. **Opening Any File via `LPS` (`lpsOpenFile`)**: selecting **LPS** in Android's "Open with" menu for any file brings the shell window to the foreground and dispatches `lpsOpenFile` on `window` with the resolved file path in `event.path`, file name in `event.name`, and file size in bytes in `event.size` (intended for read-only streaming access):
+3. **Opening Any File via `LPS` (`lpsOpenFile`)**: selecting **LPS** in Android's "Open with" menu for any file brings the shell window to the foreground and dispatches `lpsOpenFile` on `window` with the resolved file path in `event.path`, file name in `event.name`, and file size in bytes in `event.size`:
 
 ```javascript
 window.addEventListener('lpsOpenFile', (event) => {
