@@ -78,7 +78,7 @@
                 android:resource="@xml/shortcuts" />
         </activity>
 
-        <!-- Отдельное окно для изолированного просмотра .html / .htm -->
+        <!-- Separate window for isolated viewing of .html / .htm -->
         <activity
             android:name=".HtmlViewerActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
@@ -110,7 +110,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Пункт в системном меню "Открыть с помощью" для .lps (активен после выбора папки) -->
+        <!-- "Open with" menu entry for .lps files (enabled once root folder is selected) -->
         <activity-alias
             android:name=".OpenLpsAlias"
             android:enabled="false"
