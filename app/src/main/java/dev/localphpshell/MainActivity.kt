@@ -1140,26 +1140,55 @@ class MainActivity : AppCompatActivity() {
         if (uri.scheme.equals("file", ignoreCase = true)) {
             return uri.path
         }
+
         if (DocumentsContract.isDocumentUri(this, uri)) {
             val authority = uri.authority.orEmpty()
-            val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
+            val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull().orEmpty()
             if (authority == "com.android.externalstorage.documents") {
                 val parts = docId.split(":", limit = 2)
-                val volume = parts.getOrNull(0) ?: return null
+                val volume = parts.getOrNull(0)
                 val rel = parts.getOrNull(1)?.trimStart('/') ?: ""
-                return if (volume.equals("primary", ignoreCase = true)) {
-                    val base = Environment.getExternalStorageDirectory().absolutePath
-                    if (rel.isEmpty()) base else "$base/$rel"
-                } else {
-                    File("/storage/$volume", rel).absolutePath
+                if (!volume.isNullOrBlank()) {
+                    return if (volume.equals("primary", ignoreCase = true)) {
+                        val base = Environment.getExternalStorageDirectory().absolutePath
+                        if (rel.isEmpty()) base else "$base/$rel"
+                    } else {
+                        File("/storage/$volume", rel).absolutePath
+                    }
                 }
-            }
-            if (authority == "com.android.providers.downloads.documents") {
+            } else if (authority == "com.android.providers.downloads.documents") {
                 if (docId.startsWith("raw:")) {
                     return docId.removePrefix("raw:")
                 }
+            } else if (authority == "com.android.providers.media.documents") {
+                val parts = docId.split(":", limit = 2)
+                val id = parts.getOrNull(1)
+                if (!id.isNullOrBlank()) {
+                    val mediaUri = android.provider.MediaStore.Files.getContentUri("external")
+                    val fromMedia = queryDataColumn(mediaUri, "_id=?", arrayOf(id))
+                    if (!fromMedia.isNullOrBlank()) return fromMedia
+                }
             }
         }
+
+        // 1. Запрос колонки _data напрямую у ContentResolver
+        val directData = queryDataColumn(uri, null, null)
+        if (!directData.isNullOrBlank() && File(directData).exists()) {
+            return directData
+        }
+
+        // 2. Чтение реального пути файлового дескриптора через /proc/self/fd/
+        val fdPath = runCatching {
+            contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                val link = android.system.Os.readlink("/proc/self/fd/${pfd.fd}")
+                if (link.startsWith("/") && File(link).exists()) link else null
+            }
+        }.getOrNull()
+        if (!fdPath.isNullOrBlank()) {
+            return fdPath
+        }
+
+        // 3. Поиск /storage/... в пути URI
         val path = uri.path ?: return null
         val storageIdx = path.indexOf("/storage/")
         if (storageIdx >= 0) {
@@ -1172,6 +1201,19 @@ class MainActivity : AppCompatActivity() {
             if (candidate.exists()) return candidate.absolutePath
         }
         return null
+    }
+
+    private fun queryDataColumn(uri: Uri, selection: String?, selectionArgs: Array<String>?): String? {
+        return runCatching {
+            contentResolver.query(uri, arrayOf("_data"), selection, selectionArgs, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex("_data")
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
     }
 
     private fun resolveTreeUriToPath(treeUri: Uri): String? {
