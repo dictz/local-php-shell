@@ -114,7 +114,7 @@
             android:name=".OpenLpsAlias"
             android:enabled="false"
             android:exported="true"
-            android:label="LPS: *.lps viewer"
+            android:label="LPS"
             android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
