@@ -60,7 +60,8 @@ class ShellService : Service() {
         val title: String = "MyApp",
         val allowExternalLinks: Boolean = true,
         val log: Boolean = false,
-        val lpsMenu: Boolean = false
+        val lpsMenu: Boolean = false,
+        val lpsOpen: Boolean = false
     ) {
         val entryFilePath: String
             get() = entry.substringBefore('?').substringBefore('#')
@@ -410,6 +411,7 @@ class ShellService : Service() {
         var allowExternal = true
         var log = false
         var lpsMenu = false
+        var lpsOpen = false
 
         val lines = runCatching { iniFile.readLines() }.getOrDefault(emptyList())
         for (rawLine in lines) {
@@ -430,6 +432,7 @@ class ShellService : Service() {
                 "allow_external_links" -> allowExternal = parseBool(value, true)
                 "log" -> log = parseBool(value, false)
                 "lps_menu" -> lpsMenu = parseBool(value, false)
+                "lps_open" -> lpsOpen = parseBool(value, false)
             }
         }
         return AppConfig(
@@ -440,7 +443,8 @@ class ShellService : Service() {
             title = title,
             allowExternalLinks = allowExternal,
             log = log,
-            lpsMenu = lpsMenu
+            lpsMenu = lpsMenu,
+            lpsOpen = lpsOpen
         )
     }
 
@@ -463,6 +467,7 @@ class ShellService : Service() {
             allow_external_links = true
             log = false
             lps_menu = false
+            lps_open = false
         """.trimIndent() + "\n"
     }
 
@@ -667,6 +672,7 @@ class ShellService : Service() {
             .putExtra("title", config.title)
             .putExtra(EXTRA_ALLOW_EXTERNAL_LINKS, config.allowExternalLinks)
             .putExtra(EXTRA_LPS_MENU, config.lpsMenu)
+            .putExtra(EXTRA_LPS_OPEN, config.lpsOpen)
         sendBroadcast(intent)
     }
 
@@ -784,6 +790,7 @@ class ShellService : Service() {
         const val EXTRA_PICK_FOLDER = "extra_pick_folder"
         const val EXTRA_ALLOW_EXTERNAL_LINKS = "extra_allow_external_links"
         const val EXTRA_LPS_MENU = "extra_lps_menu"
+        const val EXTRA_LPS_OPEN = "extra_lps_open"
 
         private const val CHANNEL_ID = "local_php_shell_channel"
         private const val NOTIFICATION_ID = 1001
