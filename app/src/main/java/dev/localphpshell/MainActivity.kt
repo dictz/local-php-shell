@@ -1129,7 +1129,7 @@ class MainActivity : AppCompatActivity() {
             val queried = runCatching {
                 contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
                     if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L
-                }
+                } ?: -1L
             }.getOrDefault(-1L)
             if (queried >= 0L) return queried
         }
