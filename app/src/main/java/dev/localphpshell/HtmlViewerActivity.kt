@@ -2,12 +2,12 @@ package dev.localphpshell
 
 import android.annotation.SuppressLint
 import android.app.ActivityManager
-import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.view.ViewGroup
 import android.webkit.WebResourceRequest
@@ -27,6 +27,8 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
 import java.util.Locale
 
 class HtmlViewerActivity : AppCompatActivity() {
@@ -40,7 +42,7 @@ class HtmlViewerActivity : AppCompatActivity() {
     private var webView: WebView? = null
 
     @Volatile
-    private var targetHtmlUri: Uri? = null
+    private var preopenedHtmlStream: InputStream? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,7 +59,14 @@ class HtmlViewerActivity : AppCompatActivity() {
             return
         }
 
-        targetHtmlUri = uri
+        // Открываем поток сразу в onCreate, пока действует временное разрешение Intent
+        val stream = openUriStreamSafely(uri)
+        if (stream == null) {
+            finish()
+            return
+        }
+        preopenedHtmlStream = stream
+
         val displayName = resolveUriDisplayName(uri).ifBlank { "HTML Viewer" }
         setTaskDescription(ActivityManager.TaskDescription(displayName))
 
@@ -97,6 +106,18 @@ class HtmlViewerActivity : AppCompatActivity() {
         createIsolatedWebView().loadUrl(ISOLATED_HTML_URL)
     }
 
+    private fun openUriStreamSafely(uri: Uri): InputStream? {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val path = uri.path ?: return null
+            return runCatching { FileInputStream(File(path)) }.getOrNull()
+        }
+        val pfd = runCatching { contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+        if (pfd != null) {
+            return ParcelFileDescriptor.AutoCloseInputStream(pfd)
+        }
+        return runCatching { contentResolver.openInputStream(uri) }.getOrNull()
+    }
+
     override fun onResume() {
         super.onResume()
         applySystemBarAppearance()
@@ -110,6 +131,8 @@ class HtmlViewerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        runCatching { preopenedHtmlStream?.close() }
+        preopenedHtmlStream = null
         val wv = webView
         webView = null
         if (wv != null) {
@@ -155,19 +178,22 @@ class HtmlViewerActivity : AppCompatActivity() {
                 if (host == ISOLATED_HTML_HOST) {
                     val path = reqUri.path ?: ""
                     if (request.isForMainFrame && path == "/document.html") {
-                        val htmlUri = targetHtmlUri
-                        if (htmlUri != null) {
-                            val stream = runCatching { contentResolver.openInputStream(htmlUri) }.getOrNull()
-                            if (stream != null) {
-                                return WebResourceResponse("text/html", "UTF-8", stream)
-                            }
+                        val stream = preopenedHtmlStream
+                        if (stream != null) {
+                            preopenedHtmlStream = null
+                            return WebResourceResponse(
+                                "text/html",
+                                "UTF-8",
+                                200,
+                                "OK",
+                                mapOf("Cache-Control" to "no-store"),
+                                stream
+                            )
                         }
                     }
-                    // Блокируем любые привязанные внутри HTML локальные или относительные файлы
                     return forbiddenResponse()
                 }
 
-                // Запрещаем доступ к локальному PHP-серверу и внешним ресурсам со страницы
                 return forbiddenResponse()
             }
 
