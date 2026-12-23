@@ -51,7 +51,7 @@ if (isset($_GET['action'])) {
         exit;
     }
 
-    // 4. Read-only first 128 bytes preview for .lps file
+    // 4. Read-only first 128 bytes preview for file opened via "LPS"
     if ($act === 'inspect_lps' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         header('Content-Type: application/json; charset=utf-8');
         $path = $_POST['path'] ?? '';
@@ -238,13 +238,13 @@ if (isset($_GET['action'])) {
   <div id="store-log" class="log">Click "Test All Storage"</div>
 </div>
 
-<!-- 6. SYSTEM INTEGRATION (LPS MENU & OPEN .LPS) -->
+<!-- 6. SYSTEM INTEGRATION (LPS MENU & OPEN WITH LPS) -->
 <div class="card">
-  <h3>6. System Integration (LPS Text & Open .lps)</h3>
+  <h3>6. System Integration (LPS Text & Open File)</h3>
   <div class="row">
     <button onclick="log('lps-log', 'Waiting for LPS events...')" class="sec">Clear Log</button>
   </div>
-  <div id="lps-log" class="log">Waiting for "LPS" text selection (lps_menu = true) or "Open with" .lps file...</div>
+  <div id="lps-log" class="log">Waiting for "LPS" text selection (lps_menu = true) or "Open with -> LPS" file...</div>
 </div>
 
 <script>
@@ -665,7 +665,7 @@ function clearStorage() {
   log('store-log', 'Test storage entries cleared');
 }
 
-// 6. System Integration: LPS Text Selection & Open .lps File
+// 6. System Integration: LPS Text Selection & Open File via LPS
 window.addEventListener('lpsProcessText', (event) => {
   const received = event.text || '';
   log('lps-log', 'Received via LPS (' + received.length + ' chars) at ' + new Date().toLocaleTimeString() + ':\n' + received);
@@ -673,7 +673,7 @@ window.addEventListener('lpsProcessText', (event) => {
 
 window.addEventListener('lpsOpenFile', async (event) => {
   const header =
-    'Opened .lps file at ' + new Date().toLocaleTimeString() + ':\n' +
+    'Opened file via LPS at ' + new Date().toLocaleTimeString() + ':\n' +
     'Name: ' + event.name + '\n' +
     'Size: ' + event.size + ' bytes\n' +
     'Path: ' + event.path + '\n\nReading first 128 bytes...';
@@ -688,7 +688,7 @@ window.addEventListener('lpsOpenFile', async (event) => {
       return;
     }
     log('lps-log',
-      'Opened .lps file at ' + new Date().toLocaleTimeString() + ':\n' +
+      'Opened file via LPS at ' + new Date().toLocaleTimeString() + ':\n' +
       'Name: ' + event.name + '\n' +
       'Size: ' + event.size + ' bytes\n' +
       'Path: ' + event.path + '\n\n' +
