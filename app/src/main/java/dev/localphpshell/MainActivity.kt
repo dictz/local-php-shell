@@ -22,6 +22,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.view.ViewGroup
@@ -33,6 +34,7 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -52,6 +54,7 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -68,6 +71,8 @@ class MainActivity : AppCompatActivity() {
         internal const val MAX_CLIPBOARD_IMAGE_BYTES = 16L * 1024L * 1024L
         internal const val DOWNLOAD_BATCH_WINDOW_MS = 200L
         internal const val STALE_CACHE_AGE_MS = 3600_000L
+        internal const val ISOLATED_HTML_HOST = "lps-isolated.local"
+        internal const val ISOLATED_HTML_URL = "https://lps-isolated.local"
     }
 
     internal lateinit var rootContainer: FrameLayout
@@ -82,7 +87,12 @@ class MainActivity : AppCompatActivity() {
     internal var allowExternalLinks: Boolean = true
     internal var clearHistoryOnNextFinish: Boolean = false
     internal var waitingForStoragePermission: Boolean = false
+
     internal var pendingProcessText: String? = null
+    internal var pendingOpenLpsFile: Pair<String, String>? = null
+    @Volatile
+    internal var isolatedHtmlUri: Uri? = null
+    internal var pendingIsolatedHtmlLoad: Boolean = false
     internal var isLocalPageLoaded: Boolean = false
 
     internal var fileChooserCallback: ValueCallback<Array<Uri>>? = null
@@ -191,6 +201,7 @@ class MainActivity : AppCompatActivity() {
             if (!resolved.isNullOrBlank() && File(resolved).isDirectory) {
                 if (ensureMyAppScaffold(resolved)) {
                     ShellService.saveRootPath(this, resolved)
+                    setComponentEnabled("dev.localphpshell.OpenHtmlAlias", true)
                     startShellService(resolved, restart = true)
                 } else {
                     showFolderErrorDialog("Could not create myapp/app.php in the selected folder.")
@@ -303,7 +314,9 @@ class MainActivity : AppCompatActivity() {
                         true
                     )
                     val lpsMenu = intent.getBooleanExtra(ShellService.EXTRA_LPS_MENU, false)
-                    applyProcessTextMenuState(lpsMenu)
+                    val lpsOpen = intent.getBooleanExtra(ShellService.EXTRA_LPS_OPEN, false)
+                    updateExternalEntryPoints(hasRoot = true, lpsMenu = lpsMenu, lpsOpen = lpsOpen)
+
                     if (port > 0) {
                         currentPort = port
                         currentEntry = entry
@@ -311,9 +324,17 @@ class MainActivity : AppCompatActivity() {
                         setTaskDescription(ActivityManager.TaskDescription(title))
                         val url = "http://127.0.0.1:$port/$entry"
                         currentUrl = url
-                        clearHistoryOnNextFinish = true
-                        isLocalPageLoaded = false
-                        ensureWebView().loadUrl(url)
+
+                        val wv = ensureWebView()
+                        if (pendingIsolatedHtmlLoad && isolatedHtmlUri != null) {
+                            pendingIsolatedHtmlLoad = false
+                            clearHistoryOnNextFinish = true
+                            wv.loadUrl(ISOLATED_HTML_URL)
+                        } else if (!isLocalPageLoaded || pendingOpenLpsFile != null || pendingProcessText != null) {
+                            clearHistoryOnNextFinish = true
+                            isLocalPageLoaded = false
+                            wv.loadUrl(url)
+                        }
                     }
                 }
                 ShellService.ACTION_SERVER_ERROR -> {
@@ -362,6 +383,10 @@ class MainActivity : AppCompatActivity() {
                 val wv = webView
                 if (wv != null && wv.canGoBack()) {
                     wv.goBack()
+                } else if (wv?.url?.startsWith("https://$ISOLATED_HTML_HOST") == true && currentUrl != null) {
+                    isolatedHtmlUri = null
+                    clearHistoryOnNextFinish = true
+                    wv.loadUrl(currentUrl!!)
                 } else {
                     moveTaskToBack(true)
                 }
@@ -369,6 +394,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         handleIncomingProcessText(intent)
+        handleIncomingViewIntent(intent)
 
         val forcePick = shouldPickFolder(intent)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -385,6 +411,7 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingProcessText(intent)
+        handleIncomingViewIntent(intent)
         if (shouldPickFolder(intent)) {
             ensureStorageAndFolder(forcePick = true)
         }
@@ -437,6 +464,62 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun handleIncomingViewIntent(incoming: Intent?) {
+        if (incoming?.action != Intent.ACTION_VIEW) return
+        val uri = incoming.data ?: return
+        incoming.data = null
+
+        val savedRoot = ShellService.getSavedRootPath(this)
+        if (savedRoot.isNullOrBlank() || !File(savedRoot).isDirectory) {
+            isolatedHtmlUri = null
+            pendingIsolatedHtmlLoad = false
+            pendingOpenLpsFile = null
+            return
+        }
+
+        val displayName = resolveUriDisplayName(uri)
+        val lowerName = displayName.lowercase(Locale.ROOT)
+        val mime = (incoming.type ?: contentResolver.getType(uri))?.lowercase(Locale.ROOT).orEmpty()
+
+        val isLps = lowerName.endsWith(".lps")
+        val isHtml = !isLps && (
+            lowerName.endsWith(".html") ||
+                lowerName.endsWith(".htm") ||
+                mime == "text/html"
+            )
+
+        if (isHtml) {
+            isolatedHtmlUri = uri
+            val wv = webView
+            if (wv != null && currentPort > 0) {
+                pendingIsolatedHtmlLoad = false
+                wv.loadUrl(ISOLATED_HTML_URL)
+            } else {
+                pendingIsolatedHtmlLoad = true
+            }
+            return
+        }
+
+        if (isLps) {
+            val filePath = resolveContentOrFileUriToPath(uri)
+            if (filePath.isNullOrBlank()) {
+                showToast("Unable to resolve local file path for .lps")
+                return
+            }
+            val wv = webView
+            if (isLocalPageLoaded && wv != null && wv.url?.startsWith("http://127.0.0.1:") == true) {
+                dispatchOpenLpsEvent(wv, filePath, displayName)
+            } else {
+                pendingOpenLpsFile = filePath to displayName
+                if (wv != null && currentPort > 0 && wv.url?.startsWith("https://$ISOLATED_HTML_HOST") == true) {
+                    isolatedHtmlUri = null
+                    clearHistoryOnNextFinish = true
+                    wv.loadUrl("http://127.0.0.1:$currentPort/$currentEntry")
+                }
+            }
+        }
+    }
+
     private fun dispatchProcessTextEvent(view: WebView, text: String) {
         val quoted = JSONObject.quote(text)
         val js = """
@@ -449,9 +532,29 @@ class MainActivity : AppCompatActivity() {
         view.evaluateJavascript(js, null)
     }
 
-    private fun applyProcessTextMenuState(enabled: Boolean) {
+    private fun dispatchOpenLpsEvent(view: WebView, filePath: String, fileName: String) {
+        val quotedPath = JSONObject.quote(filePath)
+        val quotedName = JSONObject.quote(fileName)
+        val js = """
+            (function() {
+                var ev = new Event('lpsOpenFile');
+                ev.path = $quotedPath;
+                ev.name = $quotedName;
+                window.dispatchEvent(ev);
+            })();
+        """.trimIndent()
+        view.evaluateJavascript(js, null)
+    }
+
+    private fun updateExternalEntryPoints(hasRoot: Boolean, lpsMenu: Boolean, lpsOpen: Boolean) {
+        setComponentEnabled("dev.localphpshell.OpenHtmlAlias", hasRoot)
+        setComponentEnabled("dev.localphpshell.ProcessTextActivity", hasRoot && lpsMenu)
+        setComponentEnabled("dev.localphpshell.OpenLpsAlias", hasRoot && lpsOpen)
+    }
+
+    private fun setComponentEnabled(className: String, enabled: Boolean) {
         runCatching {
-            val component = ComponentName(this, ProcessTextActivity::class.java)
+            val component = ComponentName(this, className)
             val targetState = if (enabled) {
                 PackageManager.COMPONENT_ENABLED_STATE_ENABLED
             } else {
@@ -466,6 +569,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
 
     private fun cleanupStaleCacheFilesAsync() {
         ioExecutor.execute {
@@ -550,9 +654,14 @@ class MainActivity : AppCompatActivity() {
         val saved = ShellService.getSavedRootPath(this)
         if (forcePick || saved.isNullOrBlank() || !File(saved).isDirectory) {
             pendingProcessText = null
+            pendingOpenLpsFile = null
+            isolatedHtmlUri = null
+            pendingIsolatedHtmlLoad = false
+            updateExternalEntryPoints(hasRoot = false, lpsMenu = false, lpsOpen = false)
             intent?.removeExtra(ShellService.EXTRA_PICK_FOLDER)
             folderPickerLauncher.launch(null)
         } else {
+            setComponentEnabled("dev.localphpshell.OpenHtmlAlias", true)
             ensureMyAppScaffold(saved)
             startShellService(saved, restart = false)
         }
@@ -633,6 +742,55 @@ class MainActivity : AppCompatActivity() {
                 abortAllChunkedTransfers()
             }
 
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val uri = request?.url ?: return super.shouldInterceptRequest(view, request)
+                val host = uri.host?.lowercase(Locale.ROOT) ?: ""
+
+                // Изолированный потоковый рендер .html (без загрузки в RAM и без доступа к соседним файлам)
+                if (host == ISOLATED_HTML_HOST) {
+                    val path = uri.path ?: ""
+                    val isRootDoc = request.isForMainFrame && (path.isEmpty() || path == "/")
+                    if (isRootDoc) {
+                        val targetUri = isolatedHtmlUri
+                        if (targetUri != null) {
+                            val stream = runCatching { contentResolver.openInputStream(targetUri) }.getOrNull()
+                            if (stream != null) {
+                                return WebResourceResponse("text/html", "UTF-8", stream)
+                            }
+                        }
+                    }
+                    // Блокируем любые внешние/связанные локальные ресурсы внутри изолированного HTML
+                    return WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        403,
+                        "Forbidden",
+                        mapOf("Cache-Control" to "no-store"),
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+
+                // Если открыт изолированный HTML — запрещаем ему обращаться к локальному PHP-серверу
+                val currentWvUrl = currentUrl
+                if (isolatedHtmlUri != null && (host == "127.0.0.1" || host == "localhost") &&
+                    !request.isForMainFrame && currentWvUrl != null
+                ) {
+                    return WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        403,
+                        "Forbidden",
+                        emptyMap(),
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -644,7 +802,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (scheme == "http" || scheme == "https") {
                     val host = uri.host?.lowercase(Locale.ROOT) ?: ""
+                    if (host == ISOLATED_HTML_HOST) {
+                        return false
+                    }
                     if (host == "127.0.0.1" || host == "localhost") {
+                        isolatedHtmlUri = null
                         return false
                     }
                     if (!allowExternalLinks) {
@@ -719,6 +881,13 @@ class MainActivity : AppCompatActivity() {
                 if (polyfillJs.isNotEmpty()) {
                     view?.evaluateJavascript(polyfillJs, null)
                 }
+                if (url != null && url.startsWith("https://$ISOLATED_HTML_HOST")) {
+                    if (clearHistoryOnNextFinish) {
+                        clearHistoryOnNextFinish = false
+                        view?.clearHistory()
+                    }
+                    return
+                }
                 if (url != null && url.startsWith("http://127.0.0.1:")) {
                     isLocalPageLoaded = true
                     if (clearHistoryOnNextFinish) {
@@ -729,6 +898,11 @@ class MainActivity : AppCompatActivity() {
                     if (textToDeliver != null && view != null) {
                         pendingProcessText = null
                         dispatchProcessTextEvent(view, textToDeliver)
+                    }
+                    val lpsToDeliver = pendingOpenLpsFile
+                    if (lpsToDeliver != null && view != null) {
+                        pendingOpenLpsFile = null
+                        dispatchOpenLpsEvent(view, lpsToDeliver.first, lpsToDeliver.second)
                     }
                 }
             }
@@ -748,7 +922,10 @@ class MainActivity : AppCompatActivity() {
                     }
                     destroyWebView()
                     val recreated = ensureWebView()
-                    if (!reloadUrl.isNullOrBlank()) {
+                    if (isolatedHtmlUri != null) {
+                        clearHistoryOnNextFinish = true
+                        recreated.loadUrl(ISOLATED_HTML_URL)
+                    } else if (!reloadUrl.isNullOrBlank()) {
                         clearHistoryOnNextFinish = true
                         recreated.loadUrl(reloadUrl)
                     } else {
@@ -1027,6 +1204,56 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Close", null)
             .show()
+    }
+
+    private fun resolveUriDisplayName(uri: Uri): String {
+        if (uri.scheme.equals("content", ignoreCase = true)) {
+            val queried = runCatching {
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()
+            if (!queried.isNullOrBlank()) return queried
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: ""
+    }
+
+    private fun resolveContentOrFileUriToPath(uri: Uri): String? {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            return uri.path
+        }
+        if (DocumentsContract.isDocumentUri(this, uri)) {
+            val authority = uri.authority.orEmpty()
+            val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
+            if (authority == "com.android.externalstorage.documents") {
+                val parts = docId.split(":", limit = 2)
+                val volume = parts.getOrNull(0) ?: return null
+                val rel = parts.getOrNull(1)?.trimStart('/') ?: ""
+                return if (volume.equals("primary", ignoreCase = true)) {
+                    val base = Environment.getExternalStorageDirectory().absolutePath
+                    if (rel.isEmpty()) base else "$base/$rel"
+                } else {
+                    File("/storage/$volume", rel).absolutePath
+                }
+            }
+            if (authority == "com.android.providers.downloads.documents") {
+                if (docId.startsWith("raw:")) {
+                    return docId.removePrefix("raw:")
+                }
+            }
+        }
+        val path = uri.path ?: return null
+        val storageIdx = path.indexOf("/storage/")
+        if (storageIdx >= 0) {
+            val candidate = File(path.substring(storageIdx))
+            if (candidate.exists()) return candidate.absolutePath
+        }
+        val rootIdx = path.indexOf("/root/")
+        if (rootIdx >= 0) {
+            val candidate = File(path.substring(rootIdx + "/root".length))
+            if (candidate.exists()) return candidate.absolutePath
+        }
+        return null
     }
 
     private fun resolveTreeUriToPath(treeUri: Uri): String? {
