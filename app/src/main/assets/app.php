@@ -113,8 +113,9 @@ if (isset($_GET['action'])) {
     <a href="?action=download" class="btn">PHP (Header)</a>
     <a href="?action=download" download class="btn sec">PHP (attr download)</a>
     <button onclick="downloadBlob()">JS Blob (DOM)</button>
+    <button onclick="downloadBlobNoExt()" class="sec">Blob (Auto .json)</button>
     <button onclick="downloadDetachedLargeBlob()">Detached 2MB Blob + Revoke</button>
-    <button onclick="downloadDataUrl()" class="sec">JS DataURL</button>
+    <button onclick="downloadDataUrl()" class="sec">JS DataURL (UTF-8)</button>
   </div>
   <div id="file-log" class="log">Waiting for file actions...</div>
 </div>
@@ -154,9 +155,12 @@ if (isset($_GET['action'])) {
   </div>
   <div class="row">
     <button onclick="testClipboardWriteText()">Copy Text</button>
+    <button onclick="testClipboardWriteUtf8Item()" class="sec">Copy UTF-8 Item</button>
     <button onclick="testClipboardReadText()" class="sec">Paste Text</button>
     <button onclick="testClipboardWriteImage()">Copy PNG</button>
-    <button onclick="testClipboardReadItems()" class="sec">Paste Item</button>
+    <button onclick="testClipboardWriteLargeImage()">Copy Big PNG (~3MB)</button>
+    <button onclick="testClipboardOversizedImage()" class="sec">Copy >16MB (Limit)</button>
+    <button onclick="testClipboardReadItems()">Paste Item (Chunked)</button>
   </div>
   <div class="row">
     <a href="?test_get=123#hash" class="btn">GET + Hash</a>
@@ -239,6 +243,19 @@ function downloadBlob() {
   log('file-log', 'Triggered DOM JS Blob download (js_blob_test.txt)');
 }
 
+// Download Blob without extension (tests automatic MIME -> .json extension detection)
+function downloadBlobNoExt() {
+  const payload = JSON.stringify({ ok: true, msg: 'Автоподбор расширения .json', ts: Date.now() }, null, 2);
+  const blob = new Blob([payload], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.setAttribute('download', '');
+  a.click();
+  URL.revokeObjectURL(url);
+  log('file-log', 'Triggered Blob download with empty download attr (expected: download.json)');
+}
+
 // Download via Detached 2MB Blob + Immediate Revoke (tests polyfill prototype hook & chunking)
 function downloadDetachedLargeBlob() {
   const size = 2 * 1024 * 1024; // 2 MB (8 chunks x 256 KB)
@@ -257,15 +274,15 @@ function downloadDetachedLargeBlob() {
   log('file-log', 'Triggered detached 2MB Blob + immediate revokeObjectURL (тест_большой_файл_2MB.bin)');
 }
 
-// Download via Data URL
+// Download via plain UTF-8 Data URL (non-base64)
 function downloadDataUrl() {
-  const text = 'JS DataURL Test: ' + new Date().toISOString();
+  const text = 'Проверка UTF-8 в DataURL: Привет, мир! 🚀\nTimestamp: ' + new Date().toISOString();
   const dataUrl = 'data:text/plain;charset=utf-8,' + encodeURIComponent(text);
   const a = document.createElement('a');
   a.href = dataUrl;
-  a.download = 'js_dataurl_test.txt';
+  a.download = 'utf8_dataurl_test.txt';
   a.click();
-  log('file-log', 'Triggered JS DataURL download (js_dataurl_test.txt)');
+  log('file-log', 'Triggered plain UTF-8 DataURL download (utf8_dataurl_test.txt)');
 }
 
 // 3. Camera & Microphone + Audio Level Meter
@@ -382,7 +399,7 @@ function testTTS(isLong) {
   speechSynthesis.speak(u);
 }
 
-// 4. Clipboard (Text & PNG ClipboardItem)
+// 4. Clipboard (Text & Chunked PNG ClipboardItem)
 function hideClipPreview() {
   const img = document.getElementById('clipPreview');
   img.style.display = 'none';
@@ -400,6 +417,18 @@ async function testClipboardWriteText() {
     log('sys-log', `Copied text: "${sample}"`);
   } catch (e) {
     log('sys-log', 'Clipboard writeText error: ' + e.message);
+  }
+}
+
+async function testClipboardWriteUtf8Item() {
+  hideClipPreview();
+  const sample = 'Кириллица в ClipboardItem: Тест UTF-8 (' + new Date().toLocaleTimeString() + ')';
+  try {
+    const blob = new Blob([sample], { type: 'text/plain' });
+    await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]);
+    log('sys-log', `Copied UTF-8 ClipboardItem: "${sample}"`);
+  } catch (e) {
+    log('sys-log', 'Clipboard write UTF-8 item error: ' + e.message);
   }
 }
 
@@ -435,10 +464,59 @@ async function testClipboardWriteImage() {
   }
 }
 
+async function testClipboardWriteLargeImage() {
+  hideClipPreview();
+  log('sys-log', 'Generating ~3MB noisy PNG for chunked clipboard test...');
+  try {
+    const w = 1100, h = 1100;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    const imgData = ctx.createImageData(w, h);
+    const data = imgData.data;
+    let seed = 1337;
+    for (let i = 0; i < data.length; i += 4) {
+      seed = (seed * 16807) % 2147483647;
+      data[i] = seed & 255;
+      data[i + 1] = (seed >> 8) & 255;
+      data[i + 2] = (seed >> 16) & 255;
+      data[i + 3] = 255;
+    }
+    ctx.putImageData(imgData, 0, 0);
+    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    ctx.fillRect(20, 20, 320, 46);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 18px sans-serif';
+    ctx.fillText('Big PNG ' + new Date().toLocaleTimeString(), 32, 48);
+
+    const t0 = performance.now();
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+    const ms = Math.round(performance.now() - t0);
+    log('sys-log', `Copied Big PNG (${(blob.size / 1024 / 1024).toFixed(2)} MB) via chunks in ${ms} ms`);
+  } catch (e) {
+    log('sys-log', 'Clipboard write Big PNG error: ' + e.message);
+  }
+}
+
+async function testClipboardOversizedImage() {
+  hideClipPreview();
+  try {
+    const fakeOversized = new Blob([new Uint8Array(17 * 1024 * 1024)], { type: 'image/png' });
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': fakeOversized })]);
+    log('sys-log', 'UNEXPECTED: 17MB image was accepted');
+  } catch (e) {
+    log('sys-log', `Expected rejection for 17MB image: ${e.name} - ${e.message}`);
+  }
+}
+
 async function testClipboardReadItems() {
   hideClipPreview();
   try {
+    const t0 = performance.now();
     const items = await navigator.clipboard.read();
+    const ms = Math.round(performance.now() - t0);
     if (!items || !items.length) {
       log('sys-log', 'Clipboard is empty');
       return;
@@ -452,7 +530,7 @@ async function testClipboardReadItems() {
       const img = document.getElementById('clipPreview');
       img.src = lastClipPreviewUrl;
       img.style.display = 'block';
-      log('sys-log', `Read clipboard image: ${imgType} (${blob.size} bytes)`);
+      log('sys-log', `Read clipboard image via chunks: ${imgType} (${(blob.size / 1024).toFixed(1)} KB) in ${ms} ms`);
       return;
     }
     if (types.includes('text/plain')) {
