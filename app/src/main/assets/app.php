@@ -187,6 +187,15 @@ if (isset($_GET['action'])) {
   <div id="store-log" class="log">Click "Test All Storage"</div>
 </div>
 
+<!-- 6. SYSTEM TEXT SELECTION (LPS MENU) -->
+<div class="card">
+  <h3>6. System Text Selection (LPS Menu)</h3>
+  <div class="row">
+    <button onclick="log('lps-log', 'Waiting for &quot;LPS&quot; text selection event...')" class="sec">Clear Log</button>
+  </div>
+  <div id="lps-log" class="log">Waiting for "LPS" text selection event (set lps_menu = true in app.ini)...</div>
+</div>
+
 <script>
 const log = (id, msg) => document.getElementById(id).textContent = msg;
 let activeStream = null;
@@ -605,6 +614,12 @@ function clearStorage() {
   indexedDB.deleteDatabase('_test_db');
   log('store-log', 'Test storage entries cleared');
 }
+
+// 6. System Text Selection (LPS Menu)
+window.addEventListener('lpsProcessText', (event) => {
+  const received = event.text || '';
+  log('lps-log', `Received via LPS (${received.length} chars) at ${new Date().toLocaleTimeString()}:\n${received}`);
+});
 </script>
 </body>
 </html>
