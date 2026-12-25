@@ -57,6 +57,7 @@ class ShellService : Service() {
         val entry: String = "app.php",
         val lan: Boolean = false,
         val port: Int = 8080,
+        val workers: Int = 1,
         val title: String = "MyApp",
         val allowExternalLinks: Boolean = true,
         val log: Boolean = false,
@@ -172,6 +173,7 @@ class ShellService : Service() {
         val tmpDir = File(cacheDir, "php_tmp").apply { mkdirs() }
         val userPhpIni = ensureUserPhpIni(rootDir, tmpDir)
         val routerFile = ensureRouterScript(tmpDir)
+        val caBundle = ensureCaBundle(tmpDir)
 
         val bindHost = if (config.lan) "0.0.0.0" else "127.0.0.1"
         val chosenPort = choosePort(config.port)
@@ -188,13 +190,29 @@ class ShellService : Service() {
             "-d", "sys_temp_dir=${tmpDir.absolutePath}",
             "-d", "upload_tmp_dir=${tmpDir.absolutePath}",
             "-d", "session.save_path=${tmpDir.absolutePath}",
+            "-d", "display_errors=Off",
+            "-d", "display_startup_errors=Off",
+            "-d", "log_errors=On",
+            "-d", "error_log=${File(tmpDir, "php_errors.log").absolutePath}",
             "-d", "opcache.enable=0",
             "-d", "opcache.enable_cli=0",
             "-d", "opcache.lockfile_path=${tmpDir.absolutePath}",
             "-d", "extension_dir=${applicationInfo.nativeLibraryDir}",
-            "-d", "extension=libphp_gd.so",
-            "-S", "$bindHost:$chosenPort",
-            "-t", docRoot.absolutePath
+            "-d", "extension=libphp_gd.so"
+        )
+        if (caBundle != null) {
+            cmd.addAll(
+                listOf(
+                    "-d", "openssl.cafile=${caBundle.absolutePath}",
+                    "-d", "curl.cainfo=${caBundle.absolutePath}"
+                )
+            )
+        }
+        cmd.addAll(
+            listOf(
+                "-S", "$bindHost:$chosenPort",
+                "-t", docRoot.absolutePath
+            )
         )
         if (config.dir == "." || config.dir == "./") {
             cmd.add(routerFile.absolutePath)
@@ -206,6 +224,9 @@ class ShellService : Service() {
             put("TEMP", tmpDir.absolutePath)
             put("TMP", tmpDir.absolutePath)
             put("LD_LIBRARY_PATH", applicationInfo.nativeLibraryDir)
+            if (config.workers > 1) {
+                put("PHP_CLI_SERVER_WORKERS", config.workers.toString())
+            }
         }
         pb.redirectErrorStream(true)
 
@@ -326,7 +347,6 @@ class ShellService : Service() {
         }
     }
 
-
     private fun waitForHttp(
         proc: Process,
         port: Int,
@@ -407,6 +427,7 @@ class ShellService : Service() {
         var entry = "app.php"
         var lan = false
         var port = 8080
+        var workers = 1
         var title = "MyApp"
         var allowExternal = true
         var log = false
@@ -427,6 +448,7 @@ class ShellService : Service() {
                 "entry" -> if (value.isNotEmpty()) entry = value
                 "lan" -> lan = parseBool(value, false)
                 "port" -> port = value.toIntOrNull()?.coerceIn(0, 65535) ?: 8080
+                "workers" -> workers = value.toIntOrNull()?.coerceIn(1, 16) ?: 1
                 "title" -> if (value.isNotEmpty()) title = value
                 "allow_external_links" -> allowExternal = parseBool(value, true)
                 "log" -> log = parseBool(value, false)
@@ -438,6 +460,7 @@ class ShellService : Service() {
             entry = entry,
             lan = lan,
             port = port,
+            workers = workers,
             title = title,
             allowExternalLinks = allowExternal,
             log = log,
@@ -460,6 +483,7 @@ class ShellService : Service() {
             entry = app.php
             lan = false
             port = 8080
+            workers = 1
             title = MyApp
             allow_external_links = true
             log = false
@@ -481,6 +505,10 @@ class ShellService : Service() {
                 sys_temp_dir = "__TMP_DIR__"
                 upload_tmp_dir = "__TMP_DIR__"
                 session.save_path = "__TMP_DIR__"
+                display_errors = Off
+                display_startup_errors = Off
+                log_errors = On
+                error_log = "__TMP_DIR__/php_errors.log"
                 opcache.enable = 0
                 opcache.enable_cli = 0
                 """.trimIndent() + "\n"
@@ -509,6 +537,21 @@ class ShellService : Service() {
         }
         runCatching { out.writeText(content) }
         return out
+    }
+
+    private fun ensureCaBundle(tmpDir: File): File? {
+        val out = File(tmpDir, "cert.pem")
+        if (out.isFile && out.length() > 0L) {
+            return out
+        }
+        return runCatching {
+            assets.open("cert.pem").use { input ->
+                out.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            if (out.isFile && out.length() > 0L) out else null
+        }.getOrNull()
     }
 
     private fun writeIpInfo(rootDir: File, localUrl: String, lanEnabled: Boolean, lanUrl: String?) {
@@ -552,6 +595,9 @@ class ShellService : Service() {
         val proc = phpProcess
         phpProcess = null
         if (proc != null) {
+            val masterPid = extractPid(proc)
+            val childPids = if (masterPid > 0) findChildPids(masterPid) else emptyList()
+
             runCatching { proc.destroy() }
             val start = System.currentTimeMillis()
             while (proc.isAlive && System.currentTimeMillis() - start < 900) {
@@ -564,7 +610,43 @@ class ShellService : Service() {
             if (proc.isAlive) {
                 runCatching { proc.destroyForcibly() }
             }
+
+            for (pid in childPids) {
+                runCatching { android.os.Process.killProcess(pid) }
+            }
+            if (masterPid > 0) {
+                for (pid in findChildPids(masterPid)) {
+                    runCatching { android.os.Process.killProcess(pid) }
+                }
+            }
         }
+    }
+
+    private fun extractPid(proc: Process): Int {
+        return runCatching {
+            val field = proc.javaClass.getDeclaredField("pid")
+            field.isAccessible = true
+            field.getInt(proc)
+        }.getOrDefault(-1)
+    }
+
+    private fun findChildPids(parentPid: Int): List<Int> {
+        val result = mutableListOf<Int>()
+        val procDir = File("/proc")
+        val entries = procDir.listFiles() ?: return result
+        for (entry in entries) {
+            val pid = entry.name.toIntOrNull() ?: continue
+            if (pid == parentPid) continue
+            val stat = runCatching { File(entry, "stat").readText() }.getOrNull() ?: continue
+            val rparen = stat.lastIndexOf(')')
+            if (rparen <= 0 || rparen + 2 >= stat.length) continue
+            val fields = stat.substring(rparen + 2).trim().split(' ')
+            val ppid = fields.getOrNull(1)?.toIntOrNull() ?: continue
+            if (ppid == parentPid) {
+                result.add(pid)
+            }
+        }
+        return result
     }
 
     private fun toggleWakeLock() {
@@ -720,7 +802,7 @@ class ShellService : Service() {
             this,
             2,
             exitIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.getService(this, 2, exitIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE).let { PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE }
         )
 
         val wakeIntent = Intent(this, ShellService::class.java).setAction(ACTION_TOGGLE_WAKELOCK)
@@ -805,4 +887,3 @@ class ShellService : Service() {
         }
     }
 }
-
