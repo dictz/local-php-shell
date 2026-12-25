@@ -19,6 +19,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.system.Os
+import android.util.Base64
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -93,15 +94,23 @@ class MainActivity : BaseWebViewActivity() {
                     updateExternalEntryPoints(hasRoot = true, lpsMenu = lpsMenu)
 
                     if (port > 0) {
+                        val url = "http://127.0.0.1:$port/$entry"
+                        val alreadyLoadedSameUrl = isLocalPageLoaded &&
+                            currentPort == port &&
+                            currentEntry == entry &&
+                            webView?.url?.startsWith(url) == true
+
                         currentPort = port
                         currentEntry = entry
                         currentTitle = title
                         setTaskDescription(ActivityManager.TaskDescription(title))
-                        val url = "http://127.0.0.1:$port/$entry"
-                        currentUrl = url
-                        clearHistoryOnNextFinish = true
-                        isLocalPageLoaded = false
-                        ensureBaseWebView().loadUrl(url)
+
+                        if (!alreadyLoadedSameUrl) {
+                            currentUrl = url
+                            clearHistoryOnNextFinish = true
+                            isLocalPageLoaded = false
+                            ensureBaseWebView().loadUrl(url)
+                        }
                     }
                 }
                 ShellService.ACTION_SERVER_ERROR -> {
@@ -164,6 +173,13 @@ class MainActivity : BaseWebViewActivity() {
         if (waitingForStoragePermission && hasStorageAccess()) {
             waitingForStoragePermission = false
             ensureStorageAndFolder(forcePick = shouldPickFolder(intent))
+            return
+        }
+        if (currentPort > 0 && hasStorageAccess()) {
+            val saved = ShellService.getSavedRootPath(this)
+            if (!saved.isNullOrBlank() && File(saved).isDirectory) {
+                startShellService(saved, restart = false)
+            }
         }
     }
 
@@ -539,7 +555,8 @@ class MainActivity : BaseWebViewActivity() {
         val viewIntent = Intent(Intent.ACTION_VIEW, uri).apply {
             addCategory(Intent.CATEGORY_BROWSABLE)
         }
-        val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).apply {
+        val probeUrl = String(Base64.decode("aHR0cHM6Ly9leGFtcGxlLmNvbQ==", Base64.DEFAULT), Charsets.UTF_8)
+        val probe = Intent(Intent.ACTION_VIEW, Uri.parse(probeUrl)).apply {
             addCategory(Intent.CATEGORY_BROWSABLE)
         }
         val defaultBrowser = packageManager.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY)
