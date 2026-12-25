@@ -36,6 +36,8 @@ if (isset($_GET['action'])) {
     // 3. JSON AJAX / Fetch & Environment info
     if ($act === 'ping') {
         header('Content-Type: application/json; charset=utf-8');
+        $caFile = ini_get('openssl.cafile') ?: '';
+        $curlCa = ini_get('curl.cainfo') ?: '';
         echo json_encode([
             'php_version' => PHP_VERSION,
             'os'          => PHP_OS,
@@ -44,9 +46,11 @@ if (isset($_GET['action'])) {
             'upload_max'  => ini_get('upload_max_filesize'),
             'sqlite'      => extension_loaded('pdo_sqlite') || extension_loaded('sqlite3'),
             'curl'        => extension_loaded('curl'),
+            'openssl'     => extension_loaded('openssl'),
             'gd'          => extension_loaded('gd'),
             'mbstring'    => extension_loaded('mbstring'),
-            'fs_write'    => is_writable(__DIR__)
+            'fs_write'    => is_writable(__DIR__),
+            'ca_bundle'   => ($caFile !== '' && is_file($caFile)) || ($curlCa !== '' && is_file($curlCa))
         ], JSON_UNESCAPED_UNICODE);
         exit;
     }
@@ -101,6 +105,122 @@ if (isset($_GET['action'])) {
         ], JSON_UNESCAPED_UNICODE);
         exit;
     }
+
+    // 5. Outbound HTTP / HTTPS & SSL CA bundle probe
+    if ($act === 'net_probe' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+        header('Content-Type: application/json; charset=utf-8');
+        $url = trim((string)($_POST['url'] ?? ''));
+        $engine = (string)($_POST['engine'] ?? 'curl'); // 'curl' | 'stream'
+        $verifySsl = ($_POST['verify_ssl'] ?? '1') === '1';
+
+        if ($url === '' || !preg_match('~^https?://~i', $url)) {
+            echo json_encode(['ok' => false, 'error' => 'Invalid URL (must start with http:// or https://)'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
+        $t0 = microtime(true);
+        $result = [
+            'ok' => false,
+            'engine' => $engine,
+            'url' => $url,
+            'http_code' => 0,
+            'effective_url' => $url,
+            'content_type' => '',
+            'ssl_verify_result' => null,
+            'openssl_cafile' => ini_get('openssl.cafile') ?: '(not set)',
+            'curl_cainfo' => ini_get('curl.cainfo') ?: '(not set)',
+            'elapsed_ms' => 0,
+            'body_bytes' => 0,
+            'preview' => '',
+            'error' => ''
+        ];
+
+        if ($engine === 'curl') {
+            if (!function_exists('curl_init')) {
+                $result['error'] = 'cURL extension is not loaded in this PHP build';
+            } else {
+                $ch = curl_init($url);
+                curl_setopt_array($ch, [
+                    CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_FOLLOWLOCATION => true,
+                    CURLOPT_MAXREDIRS => 5,
+                    CURLOPT_CONNECTTIMEOUT => 8,
+                    CURLOPT_TIMEOUT => 15,
+                    CURLOPT_USERAGENT => 'PHP-Shell-NetProbe/1.0',
+                    CURLOPT_SSL_VERIFYPEER => $verifySsl,
+                    CURLOPT_SSL_VERIFYHOST => $verifySsl ? 2 : 0,
+                ]);
+                $body = curl_exec($ch);
+                $errno = curl_errno($ch);
+                $err = curl_error($ch);
+                $info = curl_getinfo($ch);
+                curl_close($ch);
+
+                $result['http_code'] = (int)($info['http_code'] ?? 0);
+                $result['effective_url'] = (string)($info['url'] ?? $url);
+                $result['content_type'] = (string)($info['content_type'] ?? '');
+                $result['ssl_verify_result'] = $info['ssl_verify_result'] ?? null;
+
+                if ($errno !== 0 || $body === false) {
+                    $result['error'] = "cURL [$errno]: $err";
+                } else {
+                    $result['ok'] = true;
+                    $result['body_bytes'] = strlen($body);
+                    $clean = preg_replace('/\s+/u', ' ', strip_tags($body));
+                    $result['preview'] = function_exists('mb_substr')
+                        ? mb_substr($clean, 0, 280, 'UTF-8')
+                        : substr($clean, 0, 280);
+                }
+            }
+        } else {
+            $ctx = stream_context_create([
+                'http' => [
+                    'method' => 'GET',
+                    'timeout' => 15,
+                    'follow_location' => 1,
+                    'max_redirects' => 5,
+                    'ignore_errors' => true,
+                    'header' => "User-Agent: PHP-Shell-NetProbe/1.0\r\n"
+                ],
+                'ssl' => [
+                    'verify_peer' => $verifySsl,
+                    'verify_peer_name' => $verifySsl,
+                    'allow_self_signed' => !$verifySsl,
+                ]
+            ]);
+            $errMsg = '';
+            set_error_handler(function ($severity, $message) use (&$errMsg) {
+                $errMsg = $message;
+                return true;
+            });
+            $body = @file_get_contents($url, false, $ctx);
+            restore_error_handler();
+
+            $headers = $http_response_header ?? [];
+            foreach ($headers as $h) {
+                if (preg_match('~^HTTP/\S+\s+(\d{3})~i', $h, $m)) {
+                    $result['http_code'] = (int)$m[1];
+                } elseif (stripos($h, 'Content-Type:') === 0) {
+                    $result['content_type'] = trim(substr($h, 13));
+                }
+            }
+
+            if ($body === false) {
+                $result['error'] = $errMsg !== '' ? $errMsg : 'Stream/OpenSSL request failed';
+            } else {
+                $result['ok'] = true;
+                $result['body_bytes'] = strlen($body);
+                $clean = preg_replace('/\s+/u', ' ', strip_tags($body));
+                $result['preview'] = function_exists('mb_substr')
+                    ? mb_substr($clean, 0, 280, 'UTF-8')
+                    : substr($clean, 0, 280);
+            }
+        }
+
+        $result['elapsed_ms'] = round((microtime(true) - $t0) * 1000, 1);
+        echo json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        exit;
+    }
 }
 ?>
 <!DOCTYPE html>
@@ -123,6 +243,7 @@ if (isset($_GET['action'])) {
   button.sec, a.btn.sec { background: var(--sec); }
   button:active, a.btn:active { opacity: 0.8; }
   input[type="file"] { font-size: 12px; max-width: 100%; }
+  input[type="url"], input[type="text"] { padding: 5px 8px; border-radius: 5px; background: var(--card); color: var(--text); border: 1px solid var(--border); font-size: 13px; flex: 1 1 200px; min-width: 0; }
   select { max-width: 240px; padding: 5px 8px; border-radius: 5px; background: var(--card); color: var(--text); border: 1px solid var(--border); font-size: 13px; }
   label { font-size: 13px; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .log { font-family: monospace; font-size: 12px; background: rgba(128,128,128,0.1); padding: 6px; border-radius: 4px; white-space: pre-wrap; word-break: break-all; margin-top: 6px; }
@@ -247,6 +368,27 @@ if (isset($_GET['action'])) {
   <div id="lps-log" class="log">Waiting for "LPS" text selection (lps_menu = true) or "Open with -> LPS" file...</div>
 </div>
 
+<!-- 7. OUTBOUND HTTP / HTTPS & SSL CA BUNDLE -->
+<div class="card">
+  <h3>7. Outbound HTTP / HTTPS & SSL Certificates</h3>
+  <div class="row">
+    <button type="button" onclick="setProbeUrl('http://example.com')" class="sec">HTTP (example.com)</button>
+    <button type="button" onclick="setProbeUrl('https://google.com')">HTTPS (Google)</button>
+    <button type="button" onclick="setProbeUrl('https://gosuslugi.ru')">HTTPS Минцифры (Госуслуги)</button>
+    <button type="button" onclick="setProbeUrl('https://github.com')">HTTPS API (GitHub)</button>
+  </div>
+  <div class="row">
+    <input id="netProbeUrl" type="url" value="https://gosuslugi.ru" placeholder="https://...">
+    <select id="netProbeEngine">
+      <option value="curl">cURL</option>
+      <option value="stream">file_get_contents (OpenSSL)</option>
+    </select>
+    <label><input id="netProbeVerify" type="checkbox" checked> Verify SSL</label>
+    <button type="button" onclick="runNetProbe()">Fetch URL</button>
+  </div>
+  <div id="net-log" class="log">Select a preset or enter URL and tap "Fetch URL"...</div>
+</div>
+
 <script>
 const log = (id, msg) => document.getElementById(id).textContent = msg;
 let activeStream = null;
@@ -262,8 +404,8 @@ fetch('?action=ping')
     log('php-info',
       'PHP: ' + d.php_version + ' (' + d.os + ') | Memory: ' + d.memory + '\n' +
       'Limits: upload=' + d.upload_max + ', post=' + d.post_max + '\n' +
-      'Extensions: SQLite=' + (d.sqlite ? 'OK' : 'NO') + ' | cURL=' + (d.curl ? 'OK' : 'NO') + ' | GD=' + (d.gd ? 'OK' : 'NO') + ' | mbstring=' + (d.mbstring ? 'OK' : 'NO') + '\n' +
-      'Directory Writable: ' + (d.fs_write ? 'YES' : 'NO') + '\n' +
+      'Extensions: SQLite=' + (d.sqlite ? 'OK' : 'NO') + ' | cURL=' + (d.curl ? 'OK' : 'NO') + ' | OpenSSL=' + (d.openssl ? 'OK' : 'NO') + ' | GD=' + (d.gd ? 'OK' : 'NO') + ' | mbstring=' + (d.mbstring ? 'OK' : 'NO') + '\n' +
+      'CA Bundle: ' + (d.ca_bundle ? 'FOUND' : 'MISSING') + ' | Directory Writable: ' + (d.fs_write ? 'YES' : 'NO') + '\n' +
       'Origin: ' + location.origin + ' (SecureContext: ' + window.isSecureContext + ')'
     );
   })
@@ -701,6 +843,48 @@ window.addEventListener('lpsOpenFile', async (event) => {
     log('lps-log', header.replace('Reading first 128 bytes...', 'Fetch error: ' + e.message));
   }
 });
+
+// 7. Outbound HTTP / HTTPS & SSL CA Bundle Probe
+function setProbeUrl(url) {
+  document.getElementById('netProbeUrl').value = url;
+  runNetProbe();
+}
+
+async function runNetProbe() {
+  const url = document.getElementById('netProbeUrl').value.trim();
+  const engine = document.getElementById('netProbeEngine').value;
+  const verify = document.getElementById('netProbeVerify').checked ? '1' : '0';
+
+  log('net-log', 'Requesting ' + url + ' via ' + engine + '...');
+  try {
+    const body = new URLSearchParams({ url, engine, verify_ssl: verify });
+    const res = await fetch('?action=net_probe', { method: 'POST', body });
+    const d = await res.json();
+
+    if (d.ok) {
+      log(
+        'net-log',
+        'SUCCESS (' + d.engine.toUpperCase() + ') in ' + d.elapsed_ms + ' ms\n' +
+        'HTTP Status: ' + d.http_code + ' | Size: ' + d.body_bytes + ' bytes\n' +
+        'Effective URL: ' + d.effective_url + '\n' +
+        'Content-Type: ' + (d.content_type || '—') + '\n' +
+        (d.ssl_verify_result !== null ? 'SSL Verify Code: ' + d.ssl_verify_result + ' (0 = OK)\n' : '') +
+        '\nPreview:\n' + (d.preview || '(empty body)')
+      );
+    } else {
+      log(
+        'net-log',
+        'ERROR (' + d.engine.toUpperCase() + ') in ' + d.elapsed_ms + ' ms\n' +
+        'Reason: ' + d.error + '\n' +
+        'HTTP Status: ' + d.http_code + '\n' +
+        'openssl.cafile: ' + d.openssl_cafile + '\n' +
+        'curl.cainfo: ' + d.curl_cainfo
+      );
+    }
+  } catch (e) {
+    log('net-log', 'Probe Fetch Error: ' + e);
+  }
+}
 </script>
 </body>
 </html>
